@@ -39,7 +39,7 @@ export const NUKE_TARGET_COLUMN_DOCS: Record<string, string> = {
   numCities: 'Number of cities.',
   score: 'Nation score. The server only returns targets within your selected score range.',
   simNukeNet:
-    'Simulated Attrition war using only nukes until war resistance reaches 0: total expected rebuild damage minus your nuke launch costs.',
+    'Simulated Attrition war using only nukes until war resistance reaches 0: total expected rebuild damage minus your nuke launch costs. Against a nation you are already at war with, damage uses that war\'s type instead (less infrastructure in Ordinary and Raid wars).',
   simMissileNet:
     'Same full-war simulation using only missiles until resistance reaches 0. Total rebuild damage minus missile launch costs.',
   nukeDamage:
@@ -100,7 +100,7 @@ export const NUKE_TARGETS_PAGE_GUIDE = [
   },
   {
     title: 'Damage modifiers',
-    body: 'We assume that each strike targets their highest-infrastructure city. Vital Defense System and Iron Dome are modeled as intercept probability (25% / 30%), a miss deals no infra damage. Fallout Shelter cuts nuke infrastructure damage by 10%. Load your nation to preset Guiding Satellite (+20% missile/nuke infra); you can toggle it in Your Nation without changing your in-game settings. War policies only change ground, air, and naval battle damage, except Moneybags: a Moneybags defender takes 5% more infrastructure damage.',
+    body: 'We assume that each strike targets their highest-infrastructure city. Vital Defense System and Iron Dome are modeled as intercept probability (25% / 30%), a miss deals no infra damage. Fallout Shelter cuts nuke infrastructure damage by 10%. Load your nation to preset Guiding Satellite (+20% missile/nuke infra); you can toggle it in Your Nation without changing your in-game settings. War policies only change ground, air, and naval battle damage, except Moneybags: a Moneybags defender takes 5% more infrastructure damage. If you are already at war with a nation, its numbers use that war\'s type (Ordinary and Raid wars destroy less infrastructure than Attrition).',
   },
   {
     title: 'War resistance and full-war net damage',

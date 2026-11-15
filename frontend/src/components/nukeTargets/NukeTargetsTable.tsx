@@ -9,7 +9,6 @@ import {
   useMantineReactTable,
   type MRT_ColumnDef,
   type MRT_ColumnOrderState,
-  type MRT_DensityState,
   type MRT_TableInstance,
   type MRT_VisibilityState,
 } from 'mantine-react-table';
@@ -29,14 +28,15 @@ import { useNavigate, type NavigateFunction } from 'react-router-dom';
 
 import type { NukeTarget } from '@/types';
 import { MrtTableToolbarInternalActions } from '@/lib/mrtTableToolbar';
-import { downloadCsv } from '@/lib/raidsCsvExport';
+import { buildTableCsv, downloadCsv } from '@/lib/raidsCsvExport';
 import {
   headerWithTooltip,
+  maxOnlyFilter,
   minOnlyFilter,
   MRT_RAIDS_BODY_CELL_PAD,
   NumericMinOnlyFilterInput,
-  wrappedHeader,
 } from '@/lib/mrtRaidsTableUi';
+import { formatCurrency, formatNumber } from '@/utils/format';
 import { NUKE_TARGET_COLUMN_DOCS, NUKE_TARGET_COLUMN_LABELS } from '@/lib/nukeTargetsColumnDocs';
 
 function handleSpaMenuAnchorClick(
@@ -51,10 +51,12 @@ function handleSpaMenuAnchorClick(
   afterNavigate();
 }
 
+/** External links in the menu hit the same unmount issue (even with target=_blank); open explicitly. */
 function handleExternalMenuLinkClick(
   e: ReactMouseEvent<HTMLAnchorElement>,
   after: () => void
 ) {
+  if (e.type === 'auxclick' && e.button !== 1) return;
   const raw = e.currentTarget.getAttribute('href');
   if (!raw || raw === '#' || !raw.startsWith('http')) return;
   e.preventDefault();
@@ -62,19 +64,12 @@ function handleExternalMenuLinkClick(
   after();
 }
 
-const formatMoney = (value: number | undefined) => {
-  if (value === undefined || Number.isNaN(value)) return '—';
-  const abs = Math.abs(value);
-  if (abs >= 1_000_000_000) return `$${(value / 1_000_000_000).toFixed(2)}B`;
-  if (abs >= 1_000_000) return `$${(value / 1_000_000).toFixed(2)}M`;
-  if (abs >= 1_000) return `$${(value / 1_000).toFixed(1)}K`;
-  return `$${Math.round(value).toLocaleString()}`;
-};
+/** "-$1.50M" style; missing values (no attacker loaded) show a dash. */
+const formatMoney = (value: number | null | undefined) =>
+  value == null || !Number.isFinite(value) ? '—' : formatCurrency(value, true, 2);
 
-const formatInfra = (value: number | undefined) => {
-  if (value === undefined || Number.isNaN(value)) return '—';
-  return Math.round(value).toLocaleString();
-};
+const formatInfra = (value: number | null | undefined) =>
+  value == null || !Number.isFinite(value) ? '—' : formatNumber(Math.round(value));
 
 const boolBadge = (on: boolean | undefined, onLabel: string) =>
   on ? (
@@ -113,41 +108,13 @@ function defenderWarPolicyCell(policy: string | undefined) {
   );
 }
 
-function buildNukeTargetsCsv(rows: NukeTarget[]): string {
-  const headers = [
-    'id',
-    'nationName',
-    'leaderName',
-    'allianceName',
-    'alliancePosition',
-    'numCities',
-    'score',
-    'simNukeNet',
-    'simMissileNet',
-    'nukeDamage',
-    'nukeDamageWithoutVds',
-    'nukeNet',
-    'missileDamage',
-    'maxInfra',
-    'avgInfra',
-    'vds',
-    'ironDome',
-    'daysInactive',
-    'defSlots',
-  ];
-  const lines = [
-    headers.join(','),
-    ...rows.map((row) =>
-      headers
-        .map((key) => {
-          const val = (row as unknown as Record<string, unknown>)[key];
-          const text = val === undefined || val === null ? '' : String(val);
-          return `"${text.replace(/"/g, '""')}"`;
-        })
-        .join(',')
-    ),
-  ];
-  return lines.join('\n');
+/** Export values: raw numbers for spreadsheets, positions as the table shows them. */
+function nukeCsvValue(columnId: string, row: NukeTarget): unknown {
+  if (columnId === 'alliancePosition') {
+    const p = row.alliancePosition;
+    return !p || p === 'NOALLIANCE' || p === 'Unknown' ? 'None' : p;
+  }
+  return (row as unknown as Record<string, unknown>)[columnId];
 }
 
 function nukeTargetsCsvFilename(): string {
@@ -159,15 +126,11 @@ export type NukeTargetsTableProps = {
   attackerNationId?: string;
   columnVisibility: MRT_VisibilityState;
   columnOrder: MRT_ColumnOrderState;
-  density: MRT_DensityState;
   onColumnVisibilityChange: (
     updater: MRT_VisibilityState | ((prev: MRT_VisibilityState) => MRT_VisibilityState)
   ) => void;
   onColumnOrderChange: (
     updater: MRT_ColumnOrderState | ((prev: MRT_ColumnOrderState) => MRT_ColumnOrderState)
-  ) => void;
-  onDensityChange: (
-    updater: MRT_DensityState | ((prev: MRT_DensityState) => MRT_DensityState)
   ) => void;
 };
 
@@ -176,19 +139,13 @@ export function NukeTargetsTable({
   attackerNationId,
   columnVisibility,
   columnOrder,
-  density,
   onColumnVisibilityChange,
   onColumnOrderChange,
-  onDensityChange,
 }: NukeTargetsTableProps) {
   const navigate = useNavigate();
   const [contextMenu, setContextMenu] = useState<{ nation: NukeTarget; x: number; y: number } | null>(
     null
   );
-
-  const sortColumnId = 'simNukeNet';
-
-  const [sorting, setSorting] = useState([{ id: sortColumnId, desc: true }]);
 
   const doc = (key: keyof typeof NUKE_TARGET_COLUMN_DOCS) =>
     headerWithTooltip(
@@ -429,8 +386,12 @@ export function NukeTargetsTable({
         Header: () => doc('defSlots'),
         size: 122,
         mantineTableBodyCellProps: { align: 'right' },
-        filterFn: minOnlyFilter,
-        Filter: NumericMinOnlyFilterInput,
+        // At most this many, like the sidebar's Defensive Wars filter.
+        filterFn: maxOnlyFilter,
+        filterVariant: 'select',
+        mantineFilterSelectProps: {
+          data: ['0', '1', '2', '3'].map((v) => ({ value: v, label: `≤ ${v}` })),
+        },
       },
       {
         accessorKey: 'beigeTurns',
@@ -468,7 +429,7 @@ export function NukeTargetsTable({
         onExportCsv={() =>
           downloadCsv(
             nukeTargetsCsvFilename(),
-            buildNukeTargetsCsv(t.getPrePaginationRowModel().rows.map((r) => r.original))
+            buildTableCsv(t, (column, row) => nukeCsvValue(column.id, row))
           )
         }
       />
@@ -479,13 +440,6 @@ export function NukeTargetsTable({
   const table = useMantineReactTable({
     columns,
     data,
-    autoResetPageIndex: false,
-    defaultColumn: {
-      Header: ({ column }) => {
-        const h = column.columnDef.header;
-        return typeof h === 'string' ? wrappedHeader(h) : null;
-      },
-    },
     enableColumnResizing: true,
     enableColumnOrdering: true,
     enableColumnDragging: false,
@@ -497,22 +451,17 @@ export function NukeTargetsTable({
     enableDensityToggle: false,
     enableFilterMatchHighlighting: false,
     globalFilterFn: 'contains',
-    filterFns: { minOnly: minOnlyFilter },
     initialState: {
       density: 'xs',
-      sorting: [{ id: sortColumnId, desc: true }],
+      sorting: [{ id: 'simNukeNet', desc: true }],
       pagination: { pageSize: 25, pageIndex: 0 },
     },
     state: {
-      sorting,
       columnVisibility,
       columnOrder,
-      density,
     },
-    onSortingChange: setSorting,
     onColumnVisibilityChange,
     onColumnOrderChange,
-    onDensityChange,
     mantineTableContainerProps: { style: { maxHeight: 'min(70vh, 720px)' } },
     mantineTableProps: {
       className: 'raids-table',
@@ -553,6 +502,14 @@ export function NukeTargetsTable({
     renderToolbarInternalActions,
   });
 
+  const damageLink =
+    attackerNationId && contextMenu
+      ? `/damage?${new URLSearchParams({
+          nation1: attackerNationId,
+          nation2: String(contextMenu.nation.id),
+        })}`
+      : null;
+
   return (
     <Stack gap="md">
       <Menu
@@ -581,6 +538,7 @@ export function NukeTargetsTable({
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => handleExternalMenuLinkClick(e, () => setContextMenu(null))}
+            onAuxClick={(e) => handleExternalMenuLinkClick(e, () => setContextMenu(null))}
           >
             Open nation page
           </Menu.Item>
@@ -592,6 +550,7 @@ export function NukeTargetsTable({
               target="_blank"
               rel="noopener noreferrer"
               onClick={(e) => handleExternalMenuLinkClick(e, () => setContextMenu(null))}
+            onAuxClick={(e) => handleExternalMenuLinkClick(e, () => setContextMenu(null))}
             >
               Open alliance page
             </Menu.Item>
@@ -607,22 +566,18 @@ export function NukeTargetsTable({
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => handleExternalMenuLinkClick(e, () => setContextMenu(null))}
+            onAuxClick={(e) => handleExternalMenuLinkClick(e, () => setContextMenu(null))}
           >
             Declare war (choose Attrition)
           </Menu.Item>
-          {attackerNationId && contextMenu ? (
+          {damageLink ? (
             <Menu.Item
               leftSection={<IconChartBar size={16} />}
               component="a"
-              href={`/damage?nation1=${encodeURIComponent(attackerNationId)}&nation2=${encodeURIComponent(
-                String(contextMenu.nation.id)
-              )}`}
-              onClick={(e) => {
-                const to = `/damage?nation1=${encodeURIComponent(attackerNationId)}&nation2=${encodeURIComponent(
-                  String(contextMenu.nation.id)
-                )}`;
-                handleSpaMenuAnchorClick(e, navigate, to, () => setContextMenu(null));
-              }}
+              href={damageLink}
+              onClick={(e) =>
+                handleSpaMenuAnchorClick(e, navigate, damageLink, () => setContextMenu(null))
+              }
             >
               Damage calculator vs this nation
             </Menu.Item>

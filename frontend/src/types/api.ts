@@ -456,10 +456,12 @@ export interface BuildData {
 }
 
 export interface BuildsResponse {
+  /** The best build for each resource; 'net income' is the best overall. */
   builds: Record<string, BuildData>;
   resources: string[];
   land: number;
-  uniqueBuilds: BuildData[];
+  /** How many builds matched the criteria. */
+  totalUniqueBuilds?: number;
   radiation?: {
     continent: Continent;
     raw: number;

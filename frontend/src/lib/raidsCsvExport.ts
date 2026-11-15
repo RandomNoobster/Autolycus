@@ -1,5 +1,5 @@
 import type { Column } from '@tanstack/react-table';
-import type { MRT_TableInstance } from 'mantine-react-table';
+import type { MRT_RowData, MRT_TableInstance } from 'mantine-react-table';
 
 import type { RaidTarget } from '@/types';
 
@@ -51,22 +51,35 @@ function exportValueForColumn(
   return '';
 }
 
-function headerLabel(column: Column<RaidTarget, unknown>): string {
+function headerLabel<T extends MRT_RowData>(column: Column<T, unknown>): string {
   const h = column.columnDef.header;
   if (typeof h === 'string' && h.length > 0) return h;
   return column.id;
 }
 
-/** All rows after filters, search, and sort; not limited to the current page. */
-export function buildRaidsCsv(table: MRT_TableInstance<RaidTarget>, options: RaidsCsvOptions = {}): string {
+/**
+ * The table's visible columns (labelled as in the header) for every row after filters, search
+ * and sort, not just the current page. `valueFor` gives a cell's export value (default: the
+ * row field named like the column).
+ */
+export function buildTableCsv<T extends MRT_RowData>(
+  table: MRT_TableInstance<T>,
+  valueFor: (column: Column<T, unknown>, row: T) => unknown = (column, row) =>
+    (row as Record<string, unknown>)[column.id],
+): string {
   const rows = table.getPrePaginationRowModel().rows;
   // MRT's own display columns (e.g. the 'mrt-row-spacer' that column resizing adds) hold no data.
   const visibleCols = table.getVisibleLeafColumns().filter((c) => !c.id.startsWith('mrt-'));
   const headerRow = visibleCols.map((c) => escapeCsvCell(headerLabel(c))).join(',');
   const dataRows = rows.map((row) =>
-    visibleCols.map((col) => escapeCsvCell(exportValueForColumn(col, row.original, options))).join(','),
+    visibleCols.map((col) => escapeCsvCell(valueFor(col, row.original))).join(','),
   );
   return [headerRow, ...dataRows].join('\r\n');
+}
+
+/** All rows after filters, search, and sort; not limited to the current page. */
+export function buildRaidsCsv(table: MRT_TableInstance<RaidTarget>, options: RaidsCsvOptions = {}): string {
+  return buildTableCsv(table, (col, target) => exportValueForColumn(col, target, options));
 }
 
 export function downloadCsv(filename: string, csvText: string): void {

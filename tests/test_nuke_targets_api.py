@@ -4,6 +4,7 @@ import contextlib
 import os
 import sqlite3
 import sys
+import time
 
 import pytest
 from flask import Flask
@@ -107,6 +108,21 @@ def test_without_an_attacker_targets_show_infra_and_projects(client, db_paths):
     assert target["vds"] is True
     assert target["defenderWarPolicy"] == "TURTLE"
     assert "nukeDamage" not in target
+
+
+def test_cached_beige_and_vacation_turns_count_down_to_now(client, db_paths):
+    nations, _ = db_paths
+    written = int(time.time()) - 5 * 3600  # at least two turn changes ago
+    _store(nations, "nations", [
+        _nation(6, color="beige", beige_turns=1, _created_at=written),  # left beige since
+        _nation(7, beige_turns=5, _created_at=written),
+        _nation(8, vacation_mode_turns=1, _created_at=written),  # back from vacation mode
+    ])
+
+    by_id = {t["id"]: t for t in client.get("/api/nuke-targets/").get_json()["targets"]}
+    assert sorted(by_id) == [6, 7, 8]
+    assert by_id[6]["beigeTurns"] == 0
+    assert 2 <= by_id[7]["beigeTurns"] <= 3
 
 
 def test_apply_attacker_damage_overrides_satellite():

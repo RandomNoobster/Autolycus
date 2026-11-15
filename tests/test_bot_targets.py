@@ -113,9 +113,16 @@ def test_who_and_do_not_raid_filters():
 
 
 def test_performance_filter_drops_nations_with_no_recorded_loot():
-    target = {"groundwin": 0.9, "nation_loot_value": 0, "net_cash_num": 50_000}
+    target = {"groundwin": 0.9, "nation_loot_value": 0, "monetary_net_num": 50_000}
     assert military.is_bad_raid_target(target)
     assert not military.is_bad_raid_target({**target, "nation_loot_value": 5})
+
+
+def test_performance_filter_matches_the_website_income_rule():
+    """Positive monetary net income counts, however little of it is cash."""
+    target = {"groundwin": 0.9, "nation_loot_value": 5, "monetary_net_num": 80_000, "net_cash_num": 3_000}
+    assert not military.is_bad_raid_target(target)
+    assert military.is_bad_raid_target({**target, "monetary_net_num": -5_000, "net_cash_num": 50_000})
 
 
 def test_turns_since_counts_even_hour_turn_changes():

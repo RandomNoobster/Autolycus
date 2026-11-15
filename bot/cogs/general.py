@@ -23,7 +23,7 @@ from bot.discord_utils import errors as err_util
 from bot.discord_utils.embeds import nation_overview_embed, verification_success_embed, verification_unlinked_embed, with_support_footer
 from bot.discord_utils.loading_display import LoadingDisplay
 from logic.api_client import call, paginate_call
-from logic.builds import calculate_builds as calculate_builds_logic
+from logic.builds import calculate_builds_cached as calculate_builds_logic
 from logic.builds import generate_build_template
 from logic.common import str_to_int
 from logic.merge_utils import get_query
@@ -191,14 +191,13 @@ class Background(commands.Cog):
                 )
                 perf_ms = int((time.perf_counter() - perf_start) * 1000)
                 logger.info(
-                    "[builds] completed ms=%s nation_id=%s infra=%s land=%s mmr=%s totalUnique=%s displayed=%s",
+                    "[builds] completed ms=%s nation_id=%s infra=%s land=%s mmr=%s totalUnique=%s",
                     perf_ms,
                     db_nation.get("id"),
                     infra_level,
                     land_amount,
                     mmr,
                     results.get("totalUniqueBuilds"),
-                    results.get("displayedUniqueBuilds"),
                 )
             except ValueError as exc:
                 reference = await err_util.report_handled_exception(
@@ -217,8 +216,9 @@ class Background(commands.Cog):
                 await ctx.edit(content="", embed=embed, attachments=[])
                 return
 
-            unique_builds = results.get("uniqueBuilds", [])
-            total_unique_builds = results.get("totalUniqueBuilds", len(unique_builds))
+            # The best net-income build is the best build overall.
+            best_build = (results.get("builds") or {}).get("net income")
+            total_unique_builds = results.get("totalUniqueBuilds", 0)
 
             mmr_values = results.get("mmr") or {}
             mmr_display = "Any MMR"
@@ -248,9 +248,7 @@ class Background(commands.Cog):
             )
             embed.add_field(name="Build Criteria", value=criteria_text, inline=False)
 
-            best_build = None
-            if unique_builds:
-                best_build = unique_builds[0]
+            if best_build:
                 upkeep_note = "" if military_upkeep else " (before military upkeep)"
                 revenue_text = f"> Net Income: `${best_build.get('net income', 0):,.2f}` per day{upkeep_note}"
                 embed.add_field(name="Best Overall Build", value=revenue_text, inline=False)

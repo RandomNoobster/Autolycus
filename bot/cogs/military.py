@@ -195,11 +195,15 @@ def raid_win_rates(attacker: dict[str, Any], target: dict[str, Any]) -> tuple[fl
 
 
 def is_bad_raid_target(target: dict[str, Any]) -> bool:
-    """The /raids performance filter: a stronger ground force, little income or no loot."""
+    """The /raids performance filter: a stronger ground force, no positive income, or no loot.
+
+    Same rule as the website's "Hide bad targets": income is the monetary net income
+    (cash plus resources at market prices), which must be above zero.
+    """
     return (
         target["groundwin"] < 0.4
         or target["nation_loot_value"] <= 0
-        or _num(target.get("net_cash_num")) < 10000
+        or _num(target.get("monetary_net_num")) <= 0
     )
 
 

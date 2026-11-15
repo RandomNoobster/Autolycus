@@ -12,6 +12,7 @@ export {
 } from './useSidebarDiscordSession';
 export { LINKED_NATION_QUERY_KEY, useLinkedNation } from './useLinkedNation';
 export { useIsMobile } from './useIsMobile';
+export { useLiveNationScore } from './useLiveNationScore';
 export { useNationId } from './useNationId';
 export { useDelayedFlag } from './useDelayedFlag';
 export { useNow } from './useNow';

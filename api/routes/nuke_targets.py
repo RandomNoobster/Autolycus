@@ -32,7 +32,8 @@ from logic.nuke_targets import (
     defender_summary,
     metrics_to_dict,
 )
-from logic.raids import calculate_days_inactive, is_in_vacation_mode, stored_time_since_war
+from logic.raids import (calculate_days_inactive, current_turn_counts, is_in_vacation_mode,
+                         stored_time_since_war)
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +114,8 @@ def get_nuke_targets() -> tuple[Any, int]:
             data_path,
             min_score=min_score,
             max_score=max_score,
-            columns=NUKE_TARGET_COLUMNS,
+            # _created_at: when each row was written, to count cached turns down to now.
+            columns=[*NUKE_TARGET_COLUMNS, "_created_at"],
             json_fields=NUKE_TARGET_JSON_FIELDS,
         )
         nations = nations_data["nations"]
@@ -167,13 +169,17 @@ def get_nuke_targets() -> tuple[Any, int]:
             )
 
         now_utc = datetime.now(timezone.utc)
+        fallback_written_at = _int_or(last_fetched, None) if last_fetched else None
         targets: list[dict[str, Any]] = []
 
         for nation in nations:
             if attacker and str(nation.get("id")) == str(attacker.get("id")):
                 continue
 
-            if is_in_vacation_mode(nation) != vmode_param:
+            # Cached counts are as of the row's write: count down the turns since (as get_raids).
+            beige_turns, vm_turns = current_turn_counts(nation, now_utc, fallback_written_at)
+            in_vm = is_in_vacation_mode({"vmode": nation.get("vmode"), "vacation_mode_turns": vm_turns})
+            if in_vm != vmode_param:
                 continue
 
             try:
@@ -198,7 +204,7 @@ def get_nuke_targets() -> tuple[Any, int]:
                 "numCities": nation.get("num_cities", 0),
                 "score": float(nation.get("score", 0) or 0),
                 "color": nation.get("color", ""),
-                "beigeTurns": nation.get("beige_turns", 0),
+                "beigeTurns": beige_turns,
                 "daysInactive": calculate_days_inactive(nation.get("last_active"), now_utc),
                 # Precomputed by the scanner (as on the raids page).
                 "defSlots": _int_or(nation.get("def_slots"), 0),

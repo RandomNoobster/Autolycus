@@ -76,13 +76,16 @@ export function formatNumber(value: number, decimals?: number): string {
  * @example
  * formatCurrency(1234567) // "$1.2M"
  * formatCurrency(1234567, false) // "$1 234 567"
+ * formatCurrency(-1500000, true, 2) // "-$1.50M"
  */
-export function formatCurrency(value: number, useMetric: boolean = true): string {
-  if (useMetric) {
-    return `$${formatMetric(value)}`;
-  }
-  const decimals = Number.isInteger(value) ? undefined : 2;
-  return `$${formatNumber(value, decimals)}`;
+export function formatCurrency(value: number, useMetric: boolean = true, decimals?: number): string {
+  if (!Number.isFinite(value)) return '—';
+  const abs = Math.abs(value);
+  const body = useMetric
+    ? formatMetric(abs, decimals ?? 1)
+    : formatNumber(abs, decimals ?? (Number.isInteger(value) ? undefined : 2));
+  // The sign goes before the dollar: -$12.3k, not $-12.3k.
+  return value < 0 && /[1-9]/.test(body) ? `-$${body}` : `$${body}`;
 }
 
 /**

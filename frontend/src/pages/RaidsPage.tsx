@@ -40,10 +40,11 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { IconX, IconBrandDiscord, IconDownload, IconInfoCircle, IconRefresh } from '@tabler/icons-react';
 import type { MRT_ColumnFiltersState, MRT_SortingState } from 'mantine-react-table';
 
-import { fetchLiveNationScore, fetchRaids, type RaidFilterParams } from '@/api';
+import { fetchRaids, type RaidFilterParams } from '@/api';
 import { getDiscordLoginUrl } from '@/api/auth';
 import { isTransientApiError, toApiError } from '@/api/errors';
 import {
+  useLiveNationScore,
   useNationId,
   useTablePersistence,
   useRaidsSearchParams,
@@ -78,7 +79,7 @@ import { MIN_QUERY_SCORE, warRangeQueryBounds } from '@/lib/warRange';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useLinkedNation } from '@/hooks/useLinkedNation';
 import type { RaidTarget } from '@/types';
-import { parseNationId } from '@/utils/nationId';
+import { normalizeNationId } from '@/utils/nationId';
 
 const RAIDS_TABLE_PERSISTENCE_DEFAULTS = {
   // Every column is visible by default.
@@ -120,14 +121,6 @@ const LOOT_OPTIONS = [
   { value: '10000000', label: '$10 million' },
   { value: '20000000', label: '$20 million' },
 ];
-
-/** A positive whole nation id as canonical digits ("0123" -> "123"), or undefined. */
-function normalizeNationId(raw: string | null | undefined): string | undefined {
-  if (!raw) return undefined;
-  const parsed = parseNationId(raw);
-  const n = parsed ? Number(parsed) : NaN;
-  return Number.isSafeInteger(n) && n > 0 ? String(n) : undefined;
-}
 
 /** The sort from a shared link (`?sort=score&sortDir=desc`). */
 function sortingFromSearchParams(sp: URLSearchParams): MRT_SortingState {
@@ -229,18 +222,7 @@ export function RaidsPage() {
     data: liveAttacker,
     isError: liveScoreError,
     isFetched: liveScoreFetched,
-  } = useQuery({
-    queryKey: ['live-nation-score', appliedNationId],
-    queryFn: () => fetchLiveNationScore(appliedNationIdNum),
-    enabled: appliedNationId !== undefined,
-    staleTime: 30_000,
-    // A 404 (no such nation) won't change by asking again.
-    refetchInterval: (query) =>
-      query.state.status === 'error' && !isTransientApiError(query.state.error) ? false : 60_000,
-    refetchOnWindowFocus: (query) =>
-      query.state.status !== 'error' || isTransientApiError(query.state.error),
-    retry: (failureCount, error) => failureCount < 1 && isTransientApiError(error),
-  });
+  } = useLiveNationScore(appliedNationId);
 
   const prevAppliedNationIdRef = useRef(appliedNationId);
   useEffect(() => {
@@ -268,8 +250,10 @@ export function RaidsPage() {
   const liveScoreFailed = liveScoreFetched && (liveScoreError || liveAttacker == null);
   const waitingForScoreBounds =
     yoursScoreUnconfirmed && !hasBootstrapYourScore && !liveScoreFailed;
-  // 'Your score' with no usable score has no war range to ask for.
-  const scoreReady = draftFilters.scoreMode !== 'yours' || yourScore !== undefined;
+  // 'Your score' with no usable score has no war range to ask for, unless the live score is
+  // unavailable: then the whole list (and the cached attacker in it) is the way forward.
+  const scoreReady =
+    draftFilters.scoreMode !== 'yours' || yourScore !== undefined || liveScoreFailed;
 
   /** Score bounds sent to the API (real P&W score from SQLite, not city-count proxy). */
   const apiScoreBounds = useMemo(() => {

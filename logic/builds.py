@@ -4,10 +4,11 @@ import asyncio
 import json
 import logging
 import math
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from . import queries
-from infra.cache import cache_historical_prices
+from infra.cache import cache_builds, cache_historical_prices
 from logic.merge_utils import get_query
 from logic.military import max_units
 from logic.revenue import (calculate_nation_modifiers, calculate_treasure_bonus,
@@ -604,8 +605,8 @@ async def calculate_builds(
         raise BuildInputError("No builds matched your criteria")
 
     # Ranking tens of thousands of builds is CPU work; keep it off the shared loop.
-    unique_builds, builds = await asyncio.to_thread(_rank_builds_sync, cities, available_resources)
-    for build in [*unique_builds[:100], *builds.values()]:
+    ranked_builds, builds = await asyncio.to_thread(_rank_builds_sync, cities, available_resources)
+    for build in builds.values():
         if "unit_upkeep" not in build:
             build["unit_upkeep"] = _unit_upkeep_report(
                 build["_max_units"],
@@ -622,17 +623,15 @@ async def calculate_builds(
     radiation_multiplier = 1 + radiation_value * food_rad_effect_mod
     food_multiplier = radiation_multiplier * seasonal_value
 
-    total_unique_builds = len(unique_builds)
-    displayed_unique_builds = min(total_unique_builds, 100)
-
     return {
+        # The best build for each resource; "net income" is the best overall.
         "builds": builds,
         "resources": available_resources,
         "land": land,
         "infrastructure": infra,
-        "uniqueBuilds": unique_builds[:100],
-        "totalUniqueBuilds": total_unique_builds,
-        "displayedUniqueBuilds": displayed_unique_builds,
+        "totalUniqueBuilds": len(ranked_builds),
+        # A cached result keeps the time it was calculated.
+        "generatedAt": datetime.now(timezone.utc).isoformat(),
         "prices": {
             "mode": price_mode,
             "live": live_prices,
@@ -661,3 +660,9 @@ async def calculate_builds(
             "combinedFoodMultiplier": food_multiplier,
         },
     }
+
+
+# The same criteria rank the same builds until prices or the nation change, so a
+# result is reused for a few minutes (keyed by every argument except call_pnw).
+# Errors are not cached.
+calculate_builds_cached = cache_builds()(calculate_builds)

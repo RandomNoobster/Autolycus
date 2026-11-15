@@ -18,3 +18,11 @@ export function parseNationId(input: string): string | null {
   const link = trimmed.match(/(?:nation\/(?:war\/declare\/)?id=|nation_id=)(\d+)/i);
   return link ? link[1] : null;
 }
+
+/** A positive whole nation id as canonical digits ("0123" -> "123"), or undefined. */
+export function normalizeNationId(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const parsed = parseNationId(raw);
+  const n = parsed ? Number(parsed) : NaN;
+  return Number.isSafeInteger(n) && n > 0 ? String(n) : undefined;
+}

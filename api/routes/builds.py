@@ -16,7 +16,7 @@ from infra.async_bridge import run_sync
 from logic.builds import (
     BuildInputError,
     NationNotFoundError,
-    calculate_builds,
+    calculate_builds_cached,
     generate_build_template,
     normalize_continent_code,
 )
@@ -126,10 +126,12 @@ def get_builds() -> tuple[Any, int]:
     Returns:
         JSON response with:
         - builds: Object mapping resource types to their optimal builds
+          ("net income" is the best build overall)
         - resources: List of resource types available
         - land: Current land value used in calculations
-        - uniqueBuilds: Array of unique build configurations
-        - generatedAt: ISO timestamp of data generation
+        - totalUniqueBuilds: How many builds matched the criteria
+        - generatedAt: ISO timestamp of the calculation. Identical requests reuse
+          a result for up to 5 minutes.
     """
     try:
         # Read nation_id from query parameters (optional for fully manual configuration)
@@ -232,7 +234,7 @@ def get_builds() -> tuple[Any, int]:
                 }), 400
         
         results = run_sync(
-            calculate_builds(
+            calculate_builds_cached(
                 call_pnw=_call_pnw,
                 nation_id=str(nation_id) if nation_id is not None else None,
                 infra=infra_level,
@@ -253,9 +255,6 @@ def get_builds() -> tuple[Any, int]:
         raw_builds = results.get('builds', {})
         transformed_builds = {k: _transform_build(v) for k, v in raw_builds.items()}
 
-        raw_unique = results.get('uniqueBuilds', [])
-        transformed_unique = [_transform_build(b) for b in raw_unique]
-
         # Format response
         return jsonify({
             'nation': results.get('nation'),
@@ -263,13 +262,11 @@ def get_builds() -> tuple[Any, int]:
             'resources': results.get('resources', []),
             'land': results.get('land'),
             'infrastructure': results.get('infrastructure'),
-            'uniqueBuilds': transformed_unique,
-            'totalUniqueBuilds': results.get('totalUniqueBuilds', len(transformed_unique)),
-            'displayedUniqueBuilds': results.get('displayedUniqueBuilds', len(transformed_unique)),
+            'totalUniqueBuilds': results.get('totalUniqueBuilds'),
             'prices': results.get('prices', {}),
             'radiation': results.get('radiation'),
             'foodModifiers': results.get('foodModifiers'),
-            'generatedAt': datetime.now(timezone.utc).isoformat()
+            'generatedAt': results.get('generatedAt') or datetime.now(timezone.utc).isoformat(),
         }), 200
 
     except NationNotFoundError as e:

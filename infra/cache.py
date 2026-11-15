@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 # TTL values in seconds
 TTL_GAME_DATA = 600       # 10 minutes - colors, radiation, treasures
 TTL_HISTORICAL_PRICES = 1800  # 30 minutes - historical price averages
+# 5 minutes - ranked city builds. Their prices already come from the 10-minute game context.
+TTL_BUILDS = 300
 
 def _redis_kwargs_from_url(url: str) -> dict[str, Any]:
     """Build aiocache Redis kwargs from redis:// or rediss:// URL."""
@@ -163,6 +165,11 @@ def cache_game_context(ttl: int = TTL_GAME_DATA):
 def cache_historical_prices(ttl: int = TTL_HISTORICAL_PRICES):
     """Cache decorator for 30-day historical price averages."""
     return _cached("historical_prices", ttl)
+
+
+def cache_builds(ttl: int = TTL_BUILDS):
+    """Cache decorator for ranked city builds, keyed by the build criteria."""
+    return _cached("builds", ttl)
 
 
 # --- Manual Cache Access ---

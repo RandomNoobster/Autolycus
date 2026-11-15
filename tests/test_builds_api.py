@@ -71,20 +71,57 @@ def test_average_prices_are_reported_only_when_used(game_context):
     assert _builds(use_live_prices=False)["prices"]["mode"] == "live"
 
 
+def _spy_on_ranking(monkeypatch):
+    """Record every ranked build list calculate_builds produces."""
+    calls = []
+    rank = builds_logic._rank_builds_sync
+
+    def spy(cities, resources):
+        ranked, best = rank(cities, resources)
+        calls.append(ranked)
+        return ranked, best
+
+    monkeypatch.setattr(builds_logic, "_rank_builds_sync", spy)
+    return calls
+
+
 @needs_db
-def test_unit_upkeep_is_charged_once_and_only_when_requested(game_context):
+def test_unit_upkeep_is_charged_once_and_only_when_requested(game_context, monkeypatch):
     without = _builds(include_military_upkeep=False)
-    with_upkeep = _builds(include_military_upkeep=True)
+    rankings = _spy_on_ranking(monkeypatch)
+    _builds(include_military_upkeep=True)
 
     def layout(build):
         return tuple(build[field] for field in IMPROVEMENT_FIELDS)
 
-    build = without["uniqueBuilds"][0]
-    same = next(b for b in with_upkeep["uniqueBuilds"] if layout(b) == layout(build))
+    build = without["builds"]["net income"]
+    same = next(b for b in rankings[0] if layout(b) == layout(build))
     upkeep = build["unit_upkeep"]["total"]
     assert upkeep > 0
     for key in ("net income", "net_cash_num", "money"):
         assert build[key] - same[key] == pytest.approx(upkeep, abs=1), key
+
+
+@needs_db
+def test_identical_criteria_reuse_the_calculation(game_context, monkeypatch):
+    cache = builds_logic.calculate_builds_cached.cache
+    asyncio.run(cache.clear(namespace="builds"))
+    rankings = _spy_on_ranking(monkeypatch)
+
+    def cached_builds(**kwargs):
+        params = {"call_pnw": _no_api, "infra": 1500, "land": 1987, "mmr": "5/5/5/3", "continent_override": "na"}
+        params.update(kwargs)
+        return asyncio.run(builds_logic.calculate_builds_cached(**params))
+
+    try:
+        first = cached_builds()
+        again = cached_builds(call_pnw=lambda query: _no_api(query))  # a new caller, same criteria
+        assert len(rankings) == 1
+        assert again == first
+        cached_builds(land=1988)
+        assert len(rankings) == 2
+    finally:
+        asyncio.run(cache.clear(namespace="builds"))
 
 
 @needs_db
@@ -186,7 +223,7 @@ def test_continent_names_are_accepted(client, monkeypatch):
         seen["continent"] = kwargs["continent_override"]
         raise builds_logic.BuildInputError("stop here")
 
-    monkeypatch.setattr(builds_routes, "calculate_builds", fake_calculate_builds)
+    monkeypatch.setattr(builds_routes, "calculate_builds_cached", fake_calculate_builds)
     monkeypatch.setattr(builds_routes, "run_sync", lambda coro, timeout=None: asyncio.run(coro))
 
     assert client.get("/api/builds/?infra=1500&land=2000&continent=North%20America").status_code == 400
@@ -194,3 +231,24 @@ def test_continent_names_are_accepted(client, monkeypatch):
     response = client.get("/api/builds/?infra=1500&land=2000&continent=atlantis")
     assert response.status_code == 400
     assert "continent must be one of" in response.get_json()["message"]
+
+
+def test_response_has_the_best_builds_and_the_calculation_time(client, monkeypatch):
+    async def fake_calculate_builds(**kwargs):
+        return {
+            "builds": {"net income": {"infrastructure": 1500, "net income": 1234.4}},
+            "resources": ["net income"],
+            "totalUniqueBuilds": 40,
+            "generatedAt": "2026-01-01T00:00:00+00:00",
+        }
+
+    monkeypatch.setattr(builds_routes, "calculate_builds_cached", fake_calculate_builds)
+    monkeypatch.setattr(builds_routes, "run_sync", lambda coro, timeout=None: asyncio.run(coro))
+
+    payload = client.get("/api/builds/?infra=1500&land=2000").get_json()
+
+    assert "uniqueBuilds" not in payload
+    assert payload["totalUniqueBuilds"] == 40
+    assert payload["generatedAt"] == "2026-01-01T00:00:00+00:00"  # a cached result keeps its time
+    assert payload["builds"]["net income"]["impTotal"] == 30
+    assert payload["builds"]["net income"]["netIncome"] == 1234
