@@ -40,12 +40,16 @@ import { sameDeviceId } from '@/lib/push';
 import {
   DM_STATE_BADGES,
   REMINDERS_QUERY_KEY,
+  REMINDER_CHANNELS_MUTATION_KEY,
   REMINDER_DELIVERY_QUERY_KEY,
   channelErrorMessage,
   describeProblem,
   dmFailureReasonText,
   formatRelativeTime,
+  isTestDmConfirmed,
+  isTestDmFailed,
   isTestDmInFlight,
+  isTestDmStalled,
   plural,
   testDmErrorMessage,
 } from '@/lib/reminderDelivery';
@@ -66,7 +70,7 @@ interface ReminderDeliveryCardProps {
 }
 
 function ProblemLine({ problem, now }: { problem: ReminderProblem; now: number }) {
-  const when = formatRelativeTime(problem.at, now);
+  const when = formatRelativeTime(problem.at, now, { past: true });
   const codeLabel =
     problem.code == null
       ? null
@@ -103,6 +107,7 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
   const [helpOpen, setHelpOpen] = useState(false);
 
   const channelsMutation = useMutation({
+    mutationKey: REMINDER_CHANNELS_MUTATION_KEY,
     mutationFn: (channels: ReminderChannels) => updateReminderChannels(channels),
     onMutate: async (channels: ReminderChannels) => {
       await queryClient.cancelQueries({ queryKey: REMINDER_DELIVERY_QUERY_KEY });
@@ -114,7 +119,8 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
     },
     onSuccess: (res) => {
       queryClient.setQueryData<ReminderDelivery>(REMINDER_DELIVERY_QUERY_KEY, res.delivery);
-      void queryClient.invalidateQueries({ queryKey: REMINDERS_QUERY_KEY });
+      // Exact: the delivery status was just set from the response.
+      void queryClient.invalidateQueries({ queryKey: REMINDERS_QUERY_KEY, exact: true });
     },
     onError: (err, _channels, onMutateResult) => {
       if (onMutateResult?.previous) {
@@ -176,13 +182,25 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
   const { channels, dm, latestTestDm, push: pushStatus, recentProblems } = delivery;
   const deviceCount = pushStatus.deviceCount;
   const pushBroken = channels.webPush && deviceCount === 0;
+  /** Browser notifications can deliver right now (the server has push keys and a device is on). */
+  const pushUsable = pushStatus.configured && deviceCount > 0;
   const ago = (iso: string | null) => {
-    const relative = formatRelativeTime(iso, now);
+    const relative = formatRelativeTime(iso, now, { past: true });
     return relative ? ` ${relative}` : '';
   };
 
   const setChannel = (channel: keyof ReminderChannels, on: boolean) => {
     const next: ReminderChannels = { ...channels, [channel]: on };
+    if (channel === 'discordDm' && on && channels.webPush && !pushUsable) {
+      // The server re-checks both channels, so keeping a broken push channel on would refuse
+      // this too and leave no way back to DMs: switch it off in the same change.
+      next.webPush = false;
+      setChannelNotice(
+        "Browser notifications can't reach you right now, so they were switched off. Turn them on again once a device has notifications on."
+      );
+      channelsMutation.mutate(next);
+      return;
+    }
     if (!next.discordDm && !next.webPush) {
       setChannelNotice(
         channel === 'discordDm'
@@ -206,10 +224,18 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
   };
 
   // Discord DM status
-  const dmBadge = DM_STATE_BADGES[dm.state] ?? DM_STATE_BADGES.unknown;
-  const testInFlight = isTestDmInFlight(delivery);
+  const testInFlight = isTestDmInFlight(delivery, now);
+  const testStalled = isTestDmStalled(delivery, now);
+  const testFailed = isTestDmFailed(delivery);
   const dmFailed = dm.state === 'failed';
-  const testAwaitingConfirmation = latestTestDm?.state === 'sent' && !latestTestDm.confirmedAt;
+  // A refused DM only needs fixing while reminders are sent as DMs (the server agrees: no "needs attention").
+  const dmFailureMatters = dmFailed && channels.discordDm;
+  const testAwaitingConfirmation = latestTestDm?.state === 'sent' && !isTestDmConfirmed(delivery);
+  const dmBadge = testStalled
+    ? { label: 'Waiting for the bot', color: 'yellow' }
+    : testFailed && (dm.state === 'unknown' || dm.state === 'pending')
+      ? { label: 'Test DM failed', color: 'orange' }
+      : (DM_STATE_BADGES[dm.state] ?? DM_STATE_BADGES.unknown);
 
   let dmStatus: ReactNode;
   if (testInFlight) {
@@ -221,14 +247,38 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
         </Text>
       </Group>
     );
+  } else if (testStalled) {
+    const requested = formatRelativeTime(latestTestDm?.requestedAt, now, { past: true });
+    dmStatus = (
+      <Text size="sm" c="dimmed">
+        Your test DM{requested ? ` from ${requested}` : ''} hasn&apos;t been sent yet. The Autolycus bot may be
+        offline; it sends the DM once it&apos;s back.
+      </Text>
+    );
   } else if (dmFailed) {
     dmStatus = (
-      <Text size="sm" c="red">
-        Not delivered{ago(dm.lastFailureAt)}. {dmFailureReasonText(dm.reason)}
+      <Text size="sm" c={dmFailureMatters ? 'red' : 'dimmed'}>
+        {dmFailureMatters ? '' : 'Discord DMs are off. '}Not delivered{ago(dm.lastFailureAt)}.{' '}
+        {dmFailureReasonText(dm.reason)}
         {dm.code != null ? (
           <Text span size="xs" c="dimmed">
             {' '}
             (Discord error {dm.code})
+          </Text>
+        ) : null}
+      </Text>
+    );
+  } else if (testFailed && latestTestDm) {
+    dmStatus = (
+      <Text size="sm" c="orange">
+        Your test DM couldn&apos;t be sent{ago(latestTestDm.requestedAt)}.{' '}
+        {latestTestDm.reason
+          ? dmFailureReasonText(latestTestDm.reason)
+          : "Discord didn't accept it right now. Try again in a minute."}
+        {latestTestDm.code != null ? (
+          <Text span size="xs" c="dimmed">
+            {' '}
+            (Discord error {latestTestDm.code})
           </Text>
         ) : null}
       </Text>
@@ -292,6 +342,19 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
         the site settings, set Notifications to Allow, then reload this page.
       </Text>
     );
+  } else if (push.devicesUnknown && push.devicesError) {
+    // Without the device list it's unknown whether this browser is on: offering Enable could
+    // replace a subscription that works.
+    pushBody = (
+      <Group gap="xs">
+        <Text size="sm" c="red">
+          Couldn&apos;t load your devices. {push.devicesError.message}
+        </Text>
+        <Button size="xs" variant="light" onClick={push.retryDevices}>
+          Try again
+        </Button>
+      </Group>
+    );
   } else {
     pushBody = (
       <Stack gap="xs">
@@ -303,6 +366,7 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
               color="gray"
               leftSection={<IconBellOff size={14} />}
               loading={sameDeviceId(push.removingDeviceId, push.thisDeviceId)}
+              disabled={push.syncing}
               onClick={push.disableThisDevice}
             >
               Turn off on this device
@@ -313,7 +377,7 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
               variant="light"
               leftSection={<IconBellRinging size={14} />}
               loading={push.enabling}
-              disabled={!push.keyReady || push.checkingThisDevice}
+              disabled={!push.keyReady || push.checkingThisDevice || push.devicesUnknown}
               onClick={push.enableThisDevice}
             >
               Enable on this device
@@ -331,9 +395,14 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
           </Button>
         </Group>
         {push.keyError && !push.keyReady ? (
-          <Text size="xs" c="red">
-            Couldn't load notification settings from the server. Reload the page to try again.
-          </Text>
+          <Group gap="xs">
+            <Text size="xs" c="red">
+              Couldn&apos;t load notification settings from the server.
+            </Text>
+            <Button size="compact-xs" variant="subtle" onClick={push.retryKey}>
+              Try again
+            </Button>
+          </Group>
         ) : null}
         <Text size="xs" c="dimmed">
           Phones can delay notifications to save battery — keep Discord DMs on for time-critical targets.
@@ -392,7 +461,7 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
             <Switch
               checked={channels.discordDm}
               onChange={(event) => setChannel('discordDm', event.currentTarget.checked)}
-              disabled={channelsMutation.isPending}
+              disabled={channelsMutation.isPending || push.syncing}
               aria-label="Send reminders as Discord DMs"
             />
           </Group>
@@ -408,7 +477,7 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
             >
               Send test DM
             </Button>
-            {!dmFailed ? (
+            {!dmFailureMatters ? (
               <Button
                 size="xs"
                 variant="subtle"
@@ -421,7 +490,7 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
               </Button>
             ) : null}
           </Group>
-          <Collapse in={dmFailed || helpOpen}>
+          <Collapse in={dmFailureMatters || helpOpen}>
             <Box pl={ROW_INDENT}>
               <DmFailureHelp reason={dm.reason} supportInviteUrl={delivery.supportInviteUrl} />
             </Box>
@@ -459,17 +528,18 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
               </Stack>
             </Group>
             {showPushSwitch ? (
+              // Stays enabled with no devices, so clicking it explains why it can't turn on.
               <Switch
                 checked={channels.webPush}
                 onChange={(event) => setChannel('webPush', event.currentTarget.checked)}
-                disabled={channelsMutation.isPending || (!channels.webPush && deviceCount === 0)}
+                disabled={channelsMutation.isPending || push.syncing}
                 aria-label="Send reminders as browser notifications"
               />
             ) : null}
           </Group>
-          {push.devicesError ? (
+          {push.devicesError && !push.devicesUnknown ? (
             <Text size="xs" c="red" pl={ROW_INDENT}>
-              Couldn't load your devices. {push.devicesError.message}
+              Couldn&apos;t refresh your devices. {push.devicesError.message}
             </Text>
           ) : null}
           {push.devices.length > 0 ? (
@@ -480,6 +550,7 @@ export function ReminderDeliveryCard({ delivery, loading, error, onRetry, push }
                 removingDeviceId={push.removingDeviceId}
                 onRemove={push.removeDevice}
                 now={now}
+                disabled={push.syncing}
               />
             </Box>
           ) : null}

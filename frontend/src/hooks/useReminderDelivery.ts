@@ -14,11 +14,15 @@ export interface UseReminderDeliveryOptions {
   /** Poll while a test DM is on its way. Default true; the sidebar turns it off. */
   poll?: boolean;
   /**
-   * When to refresh on tab focus. Default 'always'. The always-mounted sidebar uses
-   * 'whenNeedsAttention', so it only re-checks while it shows its warning.
+   * When to refresh on tab focus. Default 'always'. The always-mounted sidebar uses 'occasionally':
+   * on focus while it shows its warning (so it can clear), and otherwise only when its answer is a
+   * few minutes old (so a new problem can still raise the warning without a request per focus).
    */
-  focusRefresh?: 'always' | 'whenNeedsAttention';
+  focusRefresh?: 'always' | 'occasionally';
 }
+
+/** How old the sidebar's delivery status may get before a tab focus re-checks it. */
+const OCCASIONAL_FOCUS_REFRESH_MS = 5 * 60_000;
 
 export function useReminderDelivery({
   enabled = true,
@@ -33,7 +37,11 @@ export function useReminderDelivery({
     // Short enough that coming back from Discord (after fixing DM settings) refreshes the status.
     staleTime: 15_000,
     refetchOnWindowFocus:
-      focusRefresh === 'always' ? true : (query) => query.state.data?.needsAttention === true,
+      focusRefresh === 'always'
+        ? true
+        : (query) =>
+            query.state.data?.needsAttention === true ||
+            Date.now() - query.state.dataUpdatedAt > OCCASIONAL_FOCUS_REFRESH_MS,
     refetchInterval: poll ? (query) => deliveryPollInterval(query.state.data) : false,
   });
 }

@@ -135,7 +135,12 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 /**
- * Turn on push for this browser and return its subscription.
+ * Turn on push for this browser and return a new subscription.
+ *
+ * It always makes a fresh one: the page only offers this when the server doesn't list this
+ * browser's subscription, which is usually because the push service dropped it, so re-sending
+ * the old endpoint would just fail again. The caller may therefore discard it if registering
+ * fails.
  *
  * Call it straight from a click handler: the permission prompt is requested before any other
  * await, because browsers only show it in response to a user gesture.
@@ -182,12 +187,10 @@ export async function subscribeThisDevice(publicKey: string): Promise<PushSubscr
   try {
     await navigator.serviceWorker.register(SERVICE_WORKER_URL, { scope: SERVICE_WORKER_SCOPE });
     const registration = await withTimeout(navigator.serviceWorker.ready, SERVICE_WORKER_READY_TIMEOUT_MS);
+    // An old subscription (dropped by the push service, or made with an old server key, which
+    // also blocks subscribing with the new one) is replaced rather than re-sent.
     const existing = await registration.pushManager.getSubscription();
-    if (existing) {
-      if (subscriptionUsesKey(existing, publicKey)) return existing;
-      // Made with an old server key: it can't receive reminders and blocks subscribing with the new key.
-      await existing.unsubscribe();
-    }
+    if (existing) await existing.unsubscribe();
     return await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
   } catch (err) {
     const detail = err instanceof Error && err.message ? ` (${err.message})` : '';

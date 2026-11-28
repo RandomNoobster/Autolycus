@@ -167,9 +167,15 @@ export interface ReminderNation {
   leaderName: string;
   beigeTurns: number;
   vacationModeTurns: number;
-  /** Expected beige/vacation mode exit (ISO 8601 UTC); null until the scheduler has planned it. */
+  /**
+   * Expected beige/vacation mode exit (ISO 8601 UTC). Null until the scheduler has planned it, and
+   * when the nation isn't protected (or the exit has just passed).
+   */
   exitAt: string | null;
-  /** Next planned reminder (ISO 8601 UTC); null until the scheduler has planned it. */
+  /**
+   * Next reminder still to be sent (ISO 8601 UTC). Null before planning, and also when nothing is
+   * left to send for the exit (every lead time already passed or sent): then exitAt is set.
+   */
   nextReminderAt: string | null;
 }
 

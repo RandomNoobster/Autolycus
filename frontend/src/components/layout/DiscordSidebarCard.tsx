@@ -5,6 +5,7 @@
 import { useState } from 'react';
 import { Avatar, Button, Group, Skeleton, Stack, Text, useMantineColorScheme } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
+import { useQueryClient } from '@tanstack/react-query';
 import { IconBrandDiscord, IconLogout } from '@tabler/icons-react';
 import { useLocation } from 'react-router-dom';
 
@@ -13,6 +14,7 @@ import { getDiscordLoginUrl, logoutDiscordSession } from '@/api/auth';
 import { toApiError } from '@/api/errors';
 import { removePushDevice } from '@/api/push';
 import { endpointId, getExistingSubscription } from '@/lib/push';
+import { PUSH_DEVICES_QUERY_KEY, REMINDERS_QUERY_KEY } from '@/lib/reminderDelivery';
 import { internalNavPath } from '@/lib/internalNavPath';
 
 /** Longest logout waits for notification cleanup before continuing anyway. */
@@ -61,6 +63,7 @@ export function DiscordSidebarCard({ session, compact = false }: DiscordSidebarC
     } as const,
   };
   const [loggingOut, setLoggingOut] = useState(false);
+  const queryClient = useQueryClient();
 
   if (session.status === 'loading' && showLoadingSkeleton) {
     return <Skeleton height={compact ? 40 : 52} radius="sm" />;
@@ -113,6 +116,11 @@ export function DiscordSidebarCard({ session, compact = false }: DiscordSidebarC
         title: 'Logout failed',
         message: `${toApiError(error).message}${pushNote}`,
       });
+      if (pushReleased) {
+        // This browser's device may be gone now: refresh what the Reminders page shows about it.
+        void queryClient.invalidateQueries({ queryKey: PUSH_DEVICES_QUERY_KEY });
+        void queryClient.invalidateQueries({ queryKey: REMINDERS_QUERY_KEY });
+      }
       return;
     }
     // Full refresh so the session and every page's data start clean.

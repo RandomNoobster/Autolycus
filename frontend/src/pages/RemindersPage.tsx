@@ -9,7 +9,6 @@ import {
   Group,
   List,
   Loader,
-  NumberInput,
   Paper,
   Stack,
   Table,
@@ -18,6 +17,7 @@ import {
   ThemeIcon,
   Title,
   Transition,
+  VisuallyHidden,
   useMantineColorScheme,
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
@@ -33,33 +33,42 @@ import {
 } from '@tabler/icons-react';
 
 import { addReminder, fetchReminders, removeReminder, updateReminderConfig } from '@/api';
-import { isBackendUnreachableError, toApiError } from '@/api/errors';
+import { isBackendUnreachableError, isTransientApiError, toApiError } from '@/api/errors';
 import { getDiscordLoginUrl } from '@/api/auth';
+import { NationIdField } from '@/components/common';
 import { ReminderDeliveryCard } from '@/components/reminders';
 import { useNow, usePushSubscription, useReminderDelivery } from '@/hooks';
 import {
+  REMINDERS_QUERY_KEY,
+  REMINDER_CHANNELS_MUTATION_KEY,
   REMINDER_DELIVERY_QUERY_KEY,
   formatLocalDateTime,
   formatRelativeTime,
 } from '@/lib/reminderDelivery';
-import type { ApiError, ReminderDelivery, ReminderNation } from '@/types';
+import { normalizeNationId } from '@/utils/nationId';
+import type { ApiError, ReminderDelivery, ReminderNation, RemindersResponse } from '@/types';
 
 const REMINDER_ROW_ENTER_MS = 280;
-/** Right after adding a reminder, re-check this often (for this long) until the scheduler has planned it. */
+/** Right after a change, re-check this often (for this long): the scheduler replans within seconds. */
 const SCHEDULING_POLL_MS = 5_000;
 const SCHEDULING_POLL_WINDOW_MS = 30_000;
+/**
+ * Otherwise refresh the list this often while the page is visible: planning can take up to about
+ * 15 minutes after a turn change, exits pass, and the scheduler removes nations it can't remind about.
+ */
+const LIST_REFRESH_MS = 60_000;
 /** Limits enforced by PUT /api/raids/reminders/config. */
 const MAX_REMINDER_OFFSETS = 10;
 const MAX_REMINDER_OFFSET_MINUTES = 10_080;
 
-function ScheduleCell({ iso, now }: { iso: string | null; now: number }) {
-  if (!iso) {
-    return (
-      <Text size="sm" c="dimmed">
-        Scheduling…
-      </Text>
-    );
-  }
+const retryTransientOnce = (failureCount: number, error: unknown) =>
+  failureCount < 1 && isTransientApiError(error);
+
+function isProtected(reminder: ReminderNation): boolean {
+  return reminder.beigeTurns > 0 || reminder.vacationModeTurns > 0;
+}
+
+function TimeCell({ iso, now }: { iso: string; now: number }) {
   return (
     <Stack gap={0}>
       <Text size="sm">{formatLocalDateTime(iso) || iso}</Text>
@@ -67,6 +76,41 @@ function ScheduleCell({ iso, now }: { iso: string | null; now: number }) {
         {formatRelativeTime(iso, now)}
       </Text>
     </Stack>
+  );
+}
+
+function ScheduleNote({ children, title }: { children: string; title?: string }) {
+  return (
+    <Text size="sm" c="dimmed" title={title}>
+      {children}
+    </Text>
+  );
+}
+
+/**
+ * The API leaves `nextReminderAt` empty both before the scheduler has planned a nation and once
+ * nothing is left to send for its exit, so the exit time and turns tell the cases apart.
+ */
+function NextReminderCell({ reminder, now }: { reminder: ReminderNation; now: number }) {
+  if (reminder.nextReminderAt) return <TimeCell iso={reminder.nextReminderAt} now={now} />;
+  if (reminder.exitAt) {
+    return (
+      <ScheduleNote title="Every lead time for this exit has already passed or been sent.">
+        No more reminders before exit
+      </ScheduleNote>
+    );
+  }
+  if (isProtected(reminder)) return <ScheduleNote>Scheduling…</ScheduleNote>;
+  return <ScheduleNote>—</ScheduleNote>;
+}
+
+function ExitCell({ reminder, now }: { reminder: ReminderNation; now: number }) {
+  if (reminder.exitAt) return <TimeCell iso={reminder.exitAt} now={now} />;
+  if (isProtected(reminder)) return <ScheduleNote>Scheduling…</ScheduleNote>;
+  return (
+    <ScheduleNote title="There's no exit to remind you about; the reminder is removed at the next check.">
+      Not in beige or vacation mode
+    </ScheduleNote>
   );
 }
 
@@ -113,15 +157,22 @@ function ReminderTableRow({
           </Table.Td>
           <Table.Td>{reminder.leaderName}</Table.Td>
           <Table.Td>
-            <ScheduleCell iso={reminder.nextReminderAt} now={now} />
+            <NextReminderCell reminder={reminder} now={now} />
           </Table.Td>
           <Table.Td>
-            <ScheduleCell iso={reminder.exitAt} now={now} />
+            <ExitCell reminder={reminder} now={now} />
           </Table.Td>
           <Table.Td>{reminder.beigeTurns}</Table.Td>
           <Table.Td>{reminder.vacationModeTurns}</Table.Td>
           <Table.Td>
-            <Button size="xs" variant="light" color="red" loading={removePending} onClick={onRemove}>
+            <Button
+              size="xs"
+              variant="light"
+              color="red"
+              loading={removePending}
+              onClick={onRemove}
+              aria-label={`Delete the reminder for ${reminder.nationName}`}
+            >
               Delete
             </Button>
           </Table.Td>
@@ -194,8 +245,9 @@ function RemindersApiUnavailable({
             {message}
           </Text>
           <Text size="xs" c="dimmed">
-            This is not a sign-in problem — the app cannot talk to the Autolycus server. If you run API and frontend
-            separately, start the Flask (or Docker) backend first.
+            {import.meta.env.DEV
+              ? 'This is not a sign-in problem — the app cannot talk to the Autolycus server. If you run API and frontend separately, start the Flask (or Docker) backend first.'
+              : "This is not a sign-in problem — the Autolycus server can't be reached right now. Try again in a minute."}
           </Text>
           <Button variant="filled" color="red" onClick={onRetry}>
             Try again
@@ -319,31 +371,51 @@ function RemindersSignInPromo() {
 
 export function RemindersPage() {
   const queryClient = useQueryClient();
-  const [nationIdInput, setNationIdInput] = useState<number | ''>('');
-  const [offsetInput, setOffsetInput] = useState('');
+  /** Lead times as typed; null shows the saved ones. */
+  const [offsetDraft, setOffsetDraft] = useState<string | null>(null);
+  const [addError, setAddError] = useState<string | null>(null);
+  /** Bumped after a successful add, so the nation field starts empty again. */
+  const [addFieldKey, setAddFieldKey] = useState(0);
   const [lastAddedNationId, setLastAddedNationId] = useState<number | null>(null);
-  const [lastAddedAt, setLastAddedAt] = useState<number | null>(null);
+  /** When the user last added a nation or saved timing: the scheduler replans right after. */
+  const [lastChangeAt, setLastChangeAt] = useState<number | null>(null);
   const now = useNow();
 
   const remindersQuery = useQuery({
-    queryKey: ['reminders'],
-    queryFn: fetchReminders,
-    retry: false,
-    // Briefly after an add, re-check until the scheduler has planned the new reminder.
-    refetchInterval: (query) => {
-      if (lastAddedAt === null || Date.now() - lastAddedAt > SCHEDULING_POLL_WINDOW_MS) return false;
-      return query.state.data?.reminders.some((reminder) => !reminder.nextReminderAt) ? SCHEDULING_POLL_MS : false;
+    queryKey: REMINDERS_QUERY_KEY,
+    queryFn: async (): Promise<RemindersResponse> => {
+      const startedAt = Date.now();
+      const res = await fetchReminders();
+      // Each list carries the newest delivery status, e.g. the problem for a reminder the
+      // scheduler just removed. It doesn't replace one that arrived later, or a channel change
+      // that is still saving.
+      const deliveryState = queryClient.getQueryState(REMINDER_DELIVERY_QUERY_KEY);
+      const channelsSaving = queryClient.isMutating({ mutationKey: REMINDER_CHANNELS_MUTATION_KEY }) > 0;
+      if (res.delivery && !channelsSaving && (deliveryState?.dataUpdatedAt ?? 0) <= startedAt) {
+        queryClient.setQueryData<ReminderDelivery>(REMINDER_DELIVERY_QUERY_KEY, res.delivery);
+      }
+      return res;
     },
+    retry: retryTransientOnce,
+    staleTime: 30_000,
+    refetchOnWindowFocus: true,
+    refetchInterval: () =>
+      lastChangeAt !== null && Date.now() - lastChangeAt < SCHEDULING_POLL_WINDOW_MS
+        ? SCHEDULING_POLL_MS
+        : LIST_REFRESH_MS,
   });
 
-  // Called before the early returns below; they only call the API once reminders loaded (signed in).
-  const signedIn = remindersQuery.isSuccess;
+  const remindersError = remindersQuery.error ? toApiError(remindersQuery.error) : null;
+  const signInNeeded = remindersError !== null && isDiscordSignInNeeded(remindersError);
+  // Signed in once the list loaded; a failed refresh keeps the page (and these hooks) running.
+  const signedIn = Boolean(remindersQuery.data) && !signInNeeded;
   const deliveryQuery = useReminderDelivery({ enabled: signedIn });
   const push = usePushSubscription({ enabled: signedIn });
 
   const syncRaidsAndReminders = async () => {
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['reminders'] }),
+      // Exact: the delivery status comes with the list (and was just set from the response).
+      queryClient.invalidateQueries({ queryKey: REMINDERS_QUERY_KEY, exact: true }),
       queryClient.invalidateQueries({ queryKey: ['raids'] }),
     ]);
   };
@@ -354,8 +426,16 @@ export function RemindersPage() {
 
   const addMutation = useMutation({
     mutationFn: (nationId: number) => addReminder({ nationId }),
-    onSuccess: async (data, nationId) => {
-      notifications.show({ title: 'Reminder added', message: 'Target was added to beige reminders.', color: 'green' });
+    onMutate: (nationId: number) => ({
+      alreadyListed: Boolean(remindersQuery.data?.reminders.some((r) => r.nationId === nationId)),
+    }),
+    onSuccess: async (data, nationId, context) => {
+      if (context?.alreadyListed) {
+        notifications.show({ title: 'Already on your list', message: data.message, color: 'blue' });
+      } else {
+        notifications.show({ title: 'Reminder added', message: 'Target was added to beige reminders.', color: 'green' });
+        setLastAddedNationId(nationId);
+      }
       if (data.testDm) {
         notifications.show({
           title: 'Sending you a test DM to check delivery',
@@ -364,9 +444,8 @@ export function RemindersPage() {
         });
       }
       applyDelivery(data.delivery);
-      setNationIdInput('');
-      setLastAddedNationId(nationId);
-      setLastAddedAt(Date.now());
+      setAddFieldKey((key) => key + 1);
+      setLastChangeAt(Date.now());
       await syncRaidsAndReminders();
     },
     onError: (error: ApiError) => {
@@ -390,12 +469,14 @@ export function RemindersPage() {
     mutationFn: (beigeAlertConfig: number[]) => updateReminderConfig({ beigeAlertConfig }),
     onSuccess: async (res) => {
       const ordered = sortReminderOffsets(res.beigeAlertConfig);
-      setOffsetInput(formatOffsetConfig(ordered));
+      // Back to showing the saved list.
+      setOffsetDraft(null);
       notifications.show({
         title: 'Timing saved',
         message: `Reminders will trigger ${ordered.join(', ')} minutes before beige/VM exit.`,
         color: 'green',
       });
+      setLastChangeAt(Date.now());
       await syncRaidsAndReminders();
     },
     onError: (error: ApiError) => {
@@ -403,38 +484,43 @@ export function RemindersPage() {
     },
   });
 
-  const configDisplay = useMemo(() => {
-    const config = remindersQuery.data?.beigeAlertConfig ?? [15];
-    return formatOffsetConfig(config);
-  }, [remindersQuery.data?.beigeAlertConfig]);
+  const savedOffsets = useMemo(
+    () => sortReminderOffsets(remindersQuery.data?.beigeAlertConfig ?? [15]),
+    [remindersQuery.data?.beigeAlertConfig],
+  );
+  const savedOffsetsText = formatOffsetConfig(savedOffsets);
+  const offsetValue = offsetDraft ?? savedOffsetsText;
 
   const timingPreview = useMemo(() => {
-    const saved = sortReminderOffsets(remindersQuery.data?.beigeAlertConfig ?? [15]);
-    const trimmed = offsetInput.trim();
-    if (trimmed) {
-      const draft = parseOffsetList(offsetInput);
-      if (draft) {
-        return { label: 'Preview' as const, human: formatOffsetsHumanReadable(draft) };
-      }
+    const draft = parseOffsetList(offsetValue);
+    if (draft && formatOffsetConfig(draft) !== savedOffsetsText) {
+      return { label: 'Preview' as const, human: formatOffsetsHumanReadable(draft) };
     }
-    return { label: 'Saved' as const, human: formatOffsetsHumanReadable(saved) };
-  }, [offsetInput, remindersQuery.data?.beigeAlertConfig]);
+    return { label: 'Saved' as const, human: formatOffsetsHumanReadable(savedOffsets) };
+  }, [offsetValue, savedOffsets, savedOffsetsText]);
 
-  if (remindersQuery.isLoading) {
+  if (remindersQuery.isPending) {
     return (
       <Container size="xl" py="xl">
-        <Group justify="center">
-          <Loader />
-        </Group>
+        <Stack align="center" gap="xs">
+          {remindersQuery.fetchStatus === 'paused' ? (
+            <Text size="sm" c="dimmed">
+              You&apos;re offline. Your reminders load when you&apos;re back online.
+            </Text>
+          ) : (
+            <Loader />
+          )}
+        </Stack>
       </Container>
     );
   }
 
-  if (remindersQuery.isError) {
-    const error = toApiError(remindersQuery.error);
-    if (isDiscordSignInNeeded(error)) {
-      return <RemindersSignInPromo />;
-    }
+  if (signInNeeded) {
+    return <RemindersSignInPromo />;
+  }
+
+  if (!remindersQuery.data) {
+    const error = remindersError ?? toApiError(new Error('Something went wrong.'));
     if (isBackendUnreachableError(error)) {
       return (
         <RemindersApiUnavailable
@@ -470,8 +556,8 @@ export function RemindersPage() {
     );
   }
 
-  const reminders = remindersQuery.data?.reminders ?? [];
-  const delivery = deliveryQuery.data ?? remindersQuery.data?.delivery;
+  const reminders = remindersQuery.data.reminders;
+  const delivery = deliveryQuery.data ?? remindersQuery.data.delivery;
 
   return (
     <Container size="xl" py="xl">
@@ -488,6 +574,19 @@ export function RemindersPage() {
             {reminders.length} active
           </Badge>
         </Group>
+
+        {remindersError ? (
+          <Alert color="orange" variant="light" radius="md" title="Couldn't refresh your reminders">
+            <Group gap="sm" wrap="wrap">
+              <Text size="sm">
+                {remindersError.message} Showing the last loaded list.
+              </Text>
+              <Button size="xs" variant="light" color="orange" onClick={() => void remindersQuery.refetch()}>
+                Try again
+              </Button>
+            </Group>
+          </Alert>
+        ) : null}
 
         <ReminderDeliveryCard
           delivery={delivery}
@@ -534,16 +633,16 @@ export function RemindersPage() {
             <TextInput
               label="Reminder lead times"
               description="Up to 10 values, each from 1 to 10080 minutes (7 days). Spaces around commas are fine."
-              placeholder={configDisplay}
-              value={offsetInput}
-              onChange={(e) => setOffsetInput(e.currentTarget.value)}
+              placeholder="e.g. 60, 30, 15"
+              value={offsetValue}
+              onChange={(e) => setOffsetDraft(e.currentTarget.value)}
             />
             <Group>
               <Button
                 loading={updateConfigMutation.isPending}
                 leftSection={<IconDeviceFloppy size={18} stroke={1.5} />}
                 onClick={() => {
-                  const parsed = parseOffsetList(offsetInput);
+                  const parsed = parseOffsetList(offsetValue);
                   if (!parsed) {
                     notifications.show({
                       title: 'Invalid timing',
@@ -567,29 +666,26 @@ export function RemindersPage() {
         <Paper p="lg" withBorder radius="md">
           <Stack gap="lg">
             <Title order={3}>Add reminder</Title>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!nationIdInput || nationIdInput <= 0) {
-                  notifications.show({ title: 'Invalid nation ID', message: 'Enter a valid numeric nation ID.', color: 'red' });
+            <NationIdField
+              key={addFieldKey}
+              label="Nation"
+              placeholder="Nation ID or link to a nation"
+              value=""
+              onEdit={() => setAddError(null)}
+              onSubmit={(raw) => {
+                const nationId = normalizeNationId(raw);
+                if (!nationId) {
+                  setAddError('Enter a nation ID or a link to a nation.');
                   return;
                 }
-                addMutation.mutate(Number(nationIdInput));
+                setAddError(null);
+                addMutation.mutate(Number(nationId));
               }}
-            >
-              <Group align="end">
-                <NumberInput
-                  label="Nation ID"
-                  placeholder="123456"
-                  hideControls
-                  value={nationIdInput}
-                  onChange={(v) => setNationIdInput(typeof v === 'number' ? v : '')}
-                />
-                <Button type="submit" loading={addMutation.isPending} leftSection={<IconPlus size={18} stroke={1.5} />}>
-                  Add
-                </Button>
-              </Group>
-            </form>
+              buttonLabel="Add"
+              buttonIcon={<IconPlus size={18} stroke={1.5} />}
+              loading={addMutation.isPending}
+              errorMessage={addError}
+            />
           </Stack>
         </Paper>
 
@@ -609,7 +705,9 @@ export function RemindersPage() {
                       <Table.Th>Leaves beige/VM</Table.Th>
                       <Table.Th>Beige turns</Table.Th>
                       <Table.Th>VM turns</Table.Th>
-                      <Table.Th />
+                      <Table.Th>
+                        <VisuallyHidden>Actions</VisuallyHidden>
+                      </Table.Th>
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
@@ -619,7 +717,7 @@ export function RemindersPage() {
                         reminder={reminder}
                         now={now}
                         animateEnter={reminder.nationId === lastAddedNationId}
-                        removePending={removeMutation.isPending}
+                        removePending={removeMutation.isPending && removeMutation.variables === reminder.nationId}
                         onRemove={() => removeMutation.mutate(reminder.nationId)}
                         onEnterAnimationEnd={() => {
                           setLastAddedNationId((id) => (id === reminder.nationId ? null : id));

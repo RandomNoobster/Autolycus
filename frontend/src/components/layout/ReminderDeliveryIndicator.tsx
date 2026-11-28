@@ -20,7 +20,7 @@ export function ReminderDeliveryIndicator({ session, onNavigate }: ReminderDeliv
   const { data: delivery } = useReminderDelivery({
     enabled: signedIn,
     poll: false,
-    focusRefresh: 'whenNeedsAttention',
+    focusRefresh: 'occasionally',
   });
 
   if (!signedIn || !delivery?.needsAttention) return null;
