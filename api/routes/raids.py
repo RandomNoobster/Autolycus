@@ -185,7 +185,8 @@ def get_raids() -> tuple[Any, int]:
     List raid targets from the nations cache.
 
     Query parameters:
-        attackerNationId: Attacker for win-chance calculations (optional)
+        attackerNationId: Attacker for win-chance calculations (optional). The
+            attacker (this nation, else the linked one) is left out of the targets.
         minScore, maxScore: Score window; min is clamped to >= 15
         vmode: false (default) excludes vacation-mode nations; true includes only VM
 
@@ -325,8 +326,13 @@ def get_raids() -> tuple[Any, int]:
         now_utc = datetime.now(timezone.utc)
         fallback_updated_at = _int_or(last_fetched, None) if last_fetched else None
 
+        # The attacker can't raid itself (Nuke Targets and the bot's /raids skip it too).
+        attacker_id = str(attacker.get('id')) if attacker else None
+
         loop_t0 = time.perf_counter()
         for nation in nations:
+            if attacker_id is not None and str(nation.get('id')) == attacker_id:
+                continue
             alliance_id = str(nation.get('alliance_id', '') or '0')
             # A nation outside any alliance is NOALLIANCE whatever a partial row says,
             # so the "No alliance" filters agree with alliance_id.

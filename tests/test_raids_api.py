@@ -73,7 +73,7 @@ def test_rows_with_null_unit_counts_do_not_fail_the_list(client, db_paths):
 
     assert response.status_code == 200
     by_id = {t["id"]: t for t in response.get_json()["targets"]}
-    assert set(by_id) == {1, 2}
+    assert set(by_id) == {2}
     assert by_id[2]["groundWin"] > 0
     # The web table formats these as numbers and strings; null would crash it.
     assert (by_id[2]["soldiers"], by_id[2]["tanks"], by_id[2]["color"]) == (0, 0, "")
@@ -87,6 +87,22 @@ def test_without_a_nation_win_chances_are_left_out(client, db_paths):
 
     assert payload["attacker"]["id"] is None
     assert {t["groundWin"] for t in payload["targets"]} == {None}
+
+
+def test_the_attacker_is_not_its_own_target(client, db_paths, monkeypatch):
+    nations, _ = db_paths
+    _store(nations, "nations", [_nation(1), _nation(2), _nation(3)])
+
+    def target_ids(url):
+        payload = client.get(url).get_json()
+        return payload["attacker"]["id"], {t["id"] for t in payload["targets"]}
+
+    assert target_ids("/api/raids/?attackerNationId=2") == (2, {1, 3})
+
+    monkeypatch.setattr(raids_routes, "optional_session_profile", lambda: {"id": "3"})
+    assert target_ids("/api/raids/") == (3, {1, 2})
+    # A nation picked in the URL is the attacker; the linked nation is then a target.
+    assert target_ids("/api/raids/?attackerNationId=1") == (1, {2, 3})
 
 
 def test_cached_beige_and_vacation_turns_count_down_to_now(client, db_paths):
@@ -150,14 +166,14 @@ def test_alliance_missing_from_alliances_db_uses_the_nations_own_alliance(client
 
 def test_watch_list_is_normalized_and_tolerates_null(client, db_paths, monkeypatch):
     nations, _ = db_paths
-    _store(nations, "nations", [_nation(1), _nation(123)])
+    _store(nations, "nations", [_nation(1), _nation(2), _nation(123)])
     monkeypatch.setattr(raids_routes, "optional_session_profile",
                         lambda: {"id": "1", "beige_alerts": ["0123", "123", "junk"]})
 
     payload = client.get("/api/raids/").get_json()
     assert payload["beigeAlerts"] == ["123"]
     assert payload["discordLinked"] is True
-    assert {t["id"]: t["hasReminderActive"] for t in payload["targets"]} == {1: False, 123: True}
+    assert {t["id"]: t["hasReminderActive"] for t in payload["targets"]} == {2: False, 123: True}
 
     monkeypatch.setattr(raids_routes, "optional_session_profile",
                         lambda: {"id": True, "beige_alerts": None})
