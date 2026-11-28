@@ -106,11 +106,18 @@ body {
   text-align: center;
 }
 
-/* Primary-color focus ring on this control is visually loud in the tinted header cell. */
-.damage-mrt-table thead .damage-cost-breakdown-toggle:focus,
-.damage-mrt-table thead .damage-cost-breakdown-toggle:focus-visible {
+/*
+ * The primary-color focus ring is loud in the tinted header cell: no ring for mouse focus,
+ * a quieter inset one for keyboard focus (which must stay visible).
+ */
+.damage-mrt-table thead .damage-cost-breakdown-toggle:focus {
   outline: none !important;
   box-shadow: none !important;
+}
+
+.damage-mrt-table thead .damage-cost-breakdown-toggle:focus-visible {
+  outline: 2px solid var(--mantine-color-dimmed) !important;
+  outline-offset: -2px;
 }
 
 /*

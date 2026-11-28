@@ -4,23 +4,24 @@
  */
 
 import { useState } from 'react';
-import { Anchor, Box, Center, Group, Image, Stack, Text } from '@mantine/core';
+import { Anchor, Box, Center, Group, Image, Stack, Text, useComputedColorScheme } from '@mantine/core';
 import { IconArrowDown, IconArrowRight, IconShield, IconSword } from '@tabler/icons-react';
 
 import type { NationInfo } from '@/types';
 
 import {
+  type NationSlot,
   accentForSlot,
   mantineAnchorColorForSlot,
   nationPanelBackground,
-  nationSlotForId,
 } from './damageNationTheme';
 
 function BannerNationFlag({ nation }: { nation: NationInfo }) {
-  const [failed, setFailed] = useState(false);
+  // The URL that failed, so another nation shown here still gets its flag.
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const initial = nation.nationName.trim().charAt(0).toUpperCase() || '?';
   const url = nation.flagUrl?.trim();
-  const showImg = Boolean(url) && !failed;
+  const showImg = Boolean(url) && url !== failedUrl;
 
   return (
     <Box
@@ -41,7 +42,7 @@ function BannerNationFlag({ nation }: { nation: NationInfo }) {
           w={40}
           h={28}
           fit="cover"
-          onError={() => setFailed(true)}
+          onError={() => setFailedUrl(url ?? null)}
         />
       ) : (
         <Center w={40} h={28}>
@@ -57,12 +58,18 @@ function BannerNationFlag({ nation }: { nation: NationInfo }) {
 interface ScenarioAttackHeadingProps {
   attacker: NationInfo;
   defender: NationInfo;
-  nation1Id: number;
+  /** Form slots, so a nation compared with itself still gets one blue and one red side. */
+  attackerSlot: NationSlot;
+  defenderSlot: NationSlot;
 }
 
-export function ScenarioAttackHeading({ attacker, defender, nation1Id }: ScenarioAttackHeadingProps) {
-  const attackerSlot = nationSlotForId(attacker.id, nation1Id);
-  const defenderSlot = nationSlotForId(defender.id, nation1Id);
+export function ScenarioAttackHeading({
+  attacker,
+  defender,
+  attackerSlot,
+  defenderSlot,
+}: ScenarioAttackHeadingProps) {
+  const scheme = useComputedColorScheme('dark');
   const attackerAccent = accentForSlot(attackerSlot);
   const defenderAccent = accentForSlot(defenderSlot);
 
@@ -96,7 +103,7 @@ export function ScenarioAttackHeading({ attacker, defender, nation1Id }: Scenari
             rel="noopener noreferrer"
             fw={700}
             lineClamp={2}
-            c={mantineAnchorColorForSlot(attackerSlot)}
+            c={mantineAnchorColorForSlot(attackerSlot, scheme)}
             style={{ lineHeight: 1.25 }}
           >
             {attacker.nationName}
@@ -136,7 +143,7 @@ export function ScenarioAttackHeading({ attacker, defender, nation1Id }: Scenari
             rel="noopener noreferrer"
             fw={700}
             lineClamp={2}
-            c={mantineAnchorColorForSlot(defenderSlot)}
+            c={mantineAnchorColorForSlot(defenderSlot, scheme)}
             style={{ lineHeight: 1.25 }}
           >
             {defender.nationName}

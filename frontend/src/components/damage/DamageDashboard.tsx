@@ -7,7 +7,7 @@
 import { memo, useMemo } from 'react';
 import { Stack, Text, Paper, Tabs } from '@mantine/core';
 
-import type { ChartConfig, DamageResponse } from '@/types';
+import type { AttackStats, ChartConfig, DamageResponse } from '@/types';
 import { DamageChart } from './DamageChart';
 import { DamageTable } from './DamageTable';
 import { ScenarioAttackHeading } from './ScenarioAttackHeading';
@@ -23,46 +23,77 @@ const SCENARIO_MODES = [
     value: 'resistance',
     label: 'Per Resistance',
     description:
-      "Damage per resistance reduced. Useful for maximizing damage without beiging. This takes into account your chance of winning the attack; if you lose an attack, you still deal damage but you don't reduce the opponent's resistance.",
+      "Damage per resistance reduced. Useful for maximizing damage without beiging. This takes into account your chance of winning the attack; if you lose an attack, you still deal damage but you don't reduce the opponent's resistance. Attacks that can't reduce resistance show —.",
   },
   {
     value: 'map',
     label: 'Per MAP',
     description:
-      'Damage per MAP spent. Useful when beiging as quickly as possible.',
+      "Damage per MAP spent. Useful when MAPs, not resistance, are what limits you, for example when you can't win the attacks that reduce resistance.",
   },
 ] as const;
 
 type ScenarioMode = (typeof SCENARIO_MODES)[number]['value'];
 
+/** Each scenario with its form slots (nation 1 blue, nation 2 red, even for the same nation). */
+const SCENARIOS = [
+  { key: 'nation1Attacks', attackerSlot: 'nation1', defenderSlot: 'nation2' },
+  { key: 'nation2Attacks', attackerSlot: 'nation2', defenderSlot: 'nation1' },
+] as const;
+
 type AttackerStatsBundle =
   DamageResponse['scenarios']['nation1Attacks']['attacker']['stats'];
 
-function getStatsForMode(stats: AttackerStatsBundle, mode: ScenarioMode) {
-  if (mode === 'resistance') return stats.perResistance;
+/** The API zero-fills per-resistance rows for attacks that remove no resistance. */
+function isZeroFilled(row: AttackStats): boolean {
+  return (
+    row.netDamage === 0 &&
+    row.damageDealt === 0 &&
+    row.damageReceived === 0 &&
+    row.gasConsumed === 0 &&
+    row.munConsumed === 0 &&
+    row.steelConsumed === 0 &&
+    row.alumConsumed === 0 &&
+    row.uraniumConsumed === 0 &&
+    row.foodConsumed === 0 &&
+    row.moneyUsed === 0 &&
+    row.infraDestroyed === 0
+  );
+}
+
+function getStatsForMode(stats: AttackerStatsBundle, mode: ScenarioMode): AttackStats[] {
+  if (mode === 'resistance') {
+    return stats.perResistance.map((row) =>
+      isZeroFilled(row) ? { ...row, unavailable: true } : row,
+    );
+  }
   if (mode === 'map') return stats.perMap;
   return stats.perAttack;
 }
 
 function buildChartDataForMode(data: DamageResponse, mode: ScenarioMode): ChartConfig {
-  const { scenarios, chartData } = data;
+  const { scenarios } = data;
   const nation1Name = scenarios.nation1Attacks.attacker.info.nationName;
   const nation2Name = scenarios.nation2Attacks.attacker.info.nationName;
+  const sameName = nation1Name === nation2Name;
   const nation1Stats = getStatsForMode(scenarios.nation1Attacks.attacker.stats, mode);
   const nation2Stats = getStatsForMode(scenarios.nation2Attacks.attacker.stats, mode);
   const nation2Lookup = new Map(nation2Stats.map((row) => [row.attackType, row]));
+  const netValue = (row: AttackStats | undefined) =>
+    row && !row.unavailable ? row.netDamage : null;
 
+  // Keyed by slot, not by name: a nation can be compared with itself.
   const rows = nation1Stats.map((row) => ({
     attackType: row.label,
-    [nation1Name]: row.netDamage,
-    [nation2Name]: nation2Lookup.get(row.attackType)?.netDamage ?? 0,
+    nation1: netValue(row),
+    nation2: netValue(nation2Lookup.get(row.attackType)),
   }));
 
   return {
     data: rows,
-    series: chartData.netDamageComparison?.series ?? [
-      { name: nation1Name, color: 'blue.6' },
-      { name: nation2Name, color: 'red.6' },
+    series: [
+      { name: 'nation1', label: sameName ? `${nation1Name} (Nation 1)` : nation1Name, color: 'blue.6' },
+      { name: 'nation2', label: sameName ? `${nation2Name} (Nation 2)` : nation2Name, color: 'red.6' },
     ],
   };
 }
@@ -110,24 +141,27 @@ function DamageDashboardComponent({ data }: DamageDashboardProps) {
                 title={`Net Damage Comparison (${mode.label})`}
               />
 
-              {[scenarios.nation1Attacks, scenarios.nation2Attacks].map((scenario) => (
-                <Paper key={scenario.attacker.info.id} shadow="sm" p="lg" radius="md" withBorder>
-                  <ScenarioAttackHeading
-                    attacker={scenario.attacker.info}
-                    defender={scenario.defender.info}
-                    nation1Id={data.nations.nation1.id}
-                  />
-                  <DamageTable
-                    attackerName={scenario.attacker.info.nationName}
-                    defenderName={scenario.defender.info.nationName}
-                    attackerNationId={scenario.attacker.info.id}
-                    defenderNationId={scenario.defender.info.id}
-                    nation1Id={data.nations.nation1.id}
-                    attackerData={getStatsForMode(scenario.attacker.stats, mode.value)}
-                    defenderData={getStatsForMode(scenario.defender.stats, mode.value)}
-                  />
-                </Paper>
-              ))}
+              {SCENARIOS.map(({ key, attackerSlot, defenderSlot }) => {
+                const scenario = scenarios[key];
+                return (
+                  <Paper key={key} shadow="sm" p="lg" radius="md" withBorder>
+                    <ScenarioAttackHeading
+                      attacker={scenario.attacker.info}
+                      defender={scenario.defender.info}
+                      attackerSlot={attackerSlot}
+                      defenderSlot={defenderSlot}
+                    />
+                    <DamageTable
+                      attackerName={scenario.attacker.info.nationName}
+                      defenderName={scenario.defender.info.nationName}
+                      attackerSlot={attackerSlot}
+                      defenderSlot={defenderSlot}
+                      attackerData={getStatsForMode(scenario.attacker.stats, mode.value)}
+                      defenderData={getStatsForMode(scenario.defender.stats, mode.value)}
+                    />
+                  </Paper>
+                );
+              })}
             </Stack>
           </Tabs.Panel>
         ))}

@@ -16,8 +16,15 @@ import type {
  * @param nation2Id - Second nation ID
  * @returns DamageResponse with attack analysis
  */
-export function fetchDamage(nation1Id: number, nation2Id: number): Promise<DamageResponse> {
-  return apiGet<DamageResponse>(withQuery('/api/damage/', { nation1: nation1Id, nation2: nation2Id }));
+export function fetchDamage(
+  nation1Id: number,
+  nation2Id: number,
+  signal?: AbortSignal
+): Promise<DamageResponse> {
+  return apiGet<DamageResponse>(
+    withQuery('/api/damage/', { nation1: nation1Id, nation2: nation2Id }),
+    signal
+  );
 }
 
 /**

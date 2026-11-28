@@ -18,26 +18,37 @@ import { IconChevronDown } from '@tabler/icons-react';
 import type { AttackStats, ResourceType } from '@/types';
 import { useTablePersistence } from '@/hooks';
 import { ResourceIcon } from '@/components/common';
+import { formatCurrency, formatNumber } from '@/utils/format';
 
 import {
   type NationSlot,
   getCostClusterTheme,
   headTintForSlot,
-  nationSlotForId,
 } from './damageNationTheme';
 import { useIsMobile } from '@/hooks/useIsMobile';
 
 interface DamageTableProps {
   attackerName: string;
   defenderName: string;
-  attackerNationId: number;
-  defenderNationId: number;
-  nation1Id: number;
+  /** Form slots (nation 1 blue, nation 2 red), so a nation compared with itself keeps both colors. */
+  attackerSlot: NationSlot;
+  defenderSlot: NationSlot;
   attackerData: AttackStats[];
   defenderData: AttackStats[];
 }
 
 type CostRole = 'attacker' | 'defender';
+
+type DamageCell = NonNullable<MRT_ColumnDef<CombinedAttackRow>['Cell']>;
+
+/** Rows for attacks that can't reduce resistance have no per-resistance figures. */
+const NOT_APPLICABLE = '—';
+
+const moneyCell: DamageCell = ({ cell, row }) =>
+  row.original.unavailable ? NOT_APPLICABLE : formatCurrency(cell.getValue<number>(), false, 0);
+
+const amountCell: DamageCell = ({ cell, row }) =>
+  row.original.unavailable ? NOT_APPLICABLE : formatNumber(cell.getValue<number>(), 0);
 
 const ATTACKER_BREAKDOWN_ACCESSORS = [
   'attackerGas',
@@ -231,7 +242,7 @@ const costBreakdownToggleGroupHeader = (
           data-expanded={expanded ? 'true' : 'false'}
           style={{
             flexShrink: 0,
-            color: 'rgba(255, 255, 255, 0.55)',
+            color: 'var(--mantine-color-dimmed)',
             lineHeight: 0,
             display: 'flex',
           }}
@@ -246,6 +257,8 @@ const costBreakdownToggleGroupHeader = (
 interface CombinedAttackRow {
   attackType: string;
   label: string;
+  /** No figures for this attack in the current view (see AttackStats.unavailable). */
+  unavailable: boolean;
   netDamage: number;
   // What it costs the attacking nation (military losses + resources)
   attackerCost: number;     // attacker's military losses (damageReceived from attacker's data)
@@ -262,7 +275,7 @@ interface CombinedAttackRow {
   defenderSteel: number;
   defenderAlum: number;
   defenderUranium: number;
-  defenderMoney: number;
+  defenderMoney: number;    // cash the defender loses besides infra: loot and unit replacement
   defenderInfra: number;    // infra value defender loses = attacker's infraDestroyed
 }
 
@@ -387,7 +400,7 @@ function buildWarPartyBreakdownLeaves(
         verticalAlign: 'bottom' as const,
       },
     },
-    Cell: ({ cell }) => `$${cell.getValue<number>().toLocaleString()}`,
+    Cell: moneyCell,
   } satisfies MRT_ColumnDef<CombinedAttackRow>;
 
   const breakdownLeafColumns: MRT_ColumnDef<CombinedAttackRow>[] = [
@@ -413,7 +426,7 @@ function buildWarPartyBreakdownLeaves(
           verticalAlign: 'bottom' as const,
         },
       },
-      Cell: ({ cell }) => cell.getValue<number>().toLocaleString(),
+      Cell: amountCell,
     },
     {
       accessorKey: munKey,
@@ -438,7 +451,7 @@ function buildWarPartyBreakdownLeaves(
           verticalAlign: 'bottom' as const,
         },
       },
-      Cell: ({ cell }) => cell.getValue<number>().toLocaleString(),
+      Cell: amountCell,
     },
     {
       accessorKey: steelKey,
@@ -463,7 +476,7 @@ function buildWarPartyBreakdownLeaves(
           verticalAlign: 'bottom' as const,
         },
       },
-      Cell: ({ cell }) => cell.getValue<number>().toLocaleString(),
+      Cell: amountCell,
     },
     {
       accessorKey: alumKey,
@@ -488,7 +501,7 @@ function buildWarPartyBreakdownLeaves(
           verticalAlign: 'bottom' as const,
         },
       },
-      Cell: ({ cell }) => cell.getValue<number>().toLocaleString(),
+      Cell: amountCell,
     },
     {
       accessorKey: uraniumKey,
@@ -513,7 +526,7 @@ function buildWarPartyBreakdownLeaves(
           verticalAlign: 'bottom' as const,
         },
       },
-      Cell: ({ cell }) => cell.getValue<number>().toLocaleString(),
+      Cell: amountCell,
     },
     {
       accessorKey: moneyKey,
@@ -540,7 +553,7 @@ function buildWarPartyBreakdownLeaves(
           ...(role === 'defender' ? {} : lastBreakdownHeadExtra),
         },
       },
-      Cell: ({ cell }) => `$${cell.getValue<number>().toLocaleString()}`,
+      Cell: moneyCell,
     },
     ...(role === 'defender'
       ? [
@@ -568,7 +581,7 @@ function buildWarPartyBreakdownLeaves(
                 borderRight: cluster.strongEdge,
               },
             },
-            Cell: ({ cell }) => `$${(cell.getValue() as number).toLocaleString()}`,
+            Cell: moneyCell,
           } satisfies MRT_ColumnDef<CombinedAttackRow>,
         ]
       : []),
@@ -580,9 +593,8 @@ function buildWarPartyBreakdownLeaves(
 export function DamageTable({
   attackerName,
   defenderName,
-  attackerNationId,
-  defenderNationId,
-  nation1Id,
+  attackerSlot,
+  defenderSlot,
   attackerData,
   defenderData,
 }: DamageTableProps) {
@@ -664,8 +676,8 @@ export function DamageTable({
     [setColumnVisibility, attackerBreakdownOpen, defenderBreakdownOpen],
   );
 
-  const attackerNationSlot = nationSlotForId(attackerNationId, nation1Id);
-  const defenderNationSlot = nationSlotForId(defenderNationId, nation1Id);
+  const attackerNationSlot = attackerSlot;
+  const defenderNationSlot = defenderSlot;
   const netHeadTint = headTintForSlot(attackerNationSlot);
 
   const combinedData = useMemo<CombinedAttackRow[]>(() => {
@@ -675,6 +687,7 @@ export function DamageTable({
       return {
         attackType: attackerRow.attackType,
         label: attackerRow.label,
+        unavailable: Boolean(attackerRow.unavailable),
         netDamage: attackerRow.netDamage,
         // Attacker costs: what it costs the attacking nation
         attackerCost: attackerRow.damageReceived,       // attacker's own military losses
@@ -693,7 +706,12 @@ export function DamageTable({
         defenderSteel: defenderRow?.steelConsumed ?? 0,
         defenderAlum: defenderRow?.alumConsumed ?? 0,
         defenderUranium: defenderRow?.uraniumConsumed ?? 0,
-        defenderMoney: defenderRow?.moneyUsed ?? 0,
+        // The defender's money figure already includes the infra rebuild value, which has
+        // its own column: show the rest (loot and lost units) as Cash.
+        defenderMoney: Math.max(
+          0,
+          (defenderRow?.moneyUsed ?? 0) - (defenderRow?.infraDestroyed ?? 0),
+        ),
       };
     });
   }, [attackerData, defenderData]);
@@ -776,7 +794,17 @@ export function DamageTable({
         mantineTableHeadCellProps: {
           style: { ...DAMAGE_HEAD_CELL_PAD, ...netHeadTint, ...netDealtColumnSeams },
         },
-        Cell: ({ cell }) => {
+        Cell: ({ cell, row }) => {
+          if (row.original.unavailable) {
+            return (
+              <span
+                style={{ color: 'var(--mantine-color-dimmed)' }}
+                title="This attack can't reduce their resistance"
+              >
+                {NOT_APPLICABLE}
+              </span>
+            );
+          }
           const v = cell.getValue<number>();
           const color =
             v > 0
@@ -786,7 +814,7 @@ export function DamageTable({
                 : 'var(--mantine-color-dimmed)';
           return (
             <span style={{ color, fontVariantNumeric: 'tabular-nums' }}>
-              ${v.toLocaleString()}
+              {formatCurrency(v, false, 0)}
             </span>
           );
         },

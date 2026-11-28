@@ -3,6 +3,7 @@
  */
 
 import { Box, Flex, Group, Paper, Skeleton, Stack } from '@mantine/core';
+import { useReducedMotion } from '@mantine/hooks';
 
 const CHART_BAR_HEIGHTS_PX = [52, 88, 41, 102, 67, 94, 48, 115, 73, 61, 84, 56];
 
@@ -101,6 +102,9 @@ export function DamagePageSkeleton({
   variant = 'full',
 }: DamagePageSkeletonProps) {
   const resultsOnly = variant === 'results';
+  // No sheen or pulse for users who asked the system for reduced motion.
+  const reduceMotion = useReducedMotion();
+  if (reduceMotion) animated = false;
 
   return (
     <Stack gap="lg">

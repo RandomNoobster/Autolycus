@@ -565,6 +565,11 @@ export interface AttackStats {
   foodConsumed: number;
   moneyUsed: number;
   infraDestroyed: number;
+  /**
+   * Set by the frontend on per-resistance rows for attacks that can't lower resistance
+   * (the API fills those rows with zeros).
+   */
+  unavailable?: boolean;
 }
 
 export interface AttackStatsSet {
@@ -584,13 +589,17 @@ export interface DamageScenario {
 }
 
 export interface ChartDataSeries {
+  /** Data key of the series in each point. */
   name: string;
+  /** Legend and tooltip text (defaults to the name). */
+  label?: string;
   color: string;
 }
 
 export interface ChartDataPoint {
   attackType: string;
-  [key: string]: string | number;
+  /** null leaves the bar out. */
+  [key: string]: string | number | null;
 }
 
 export interface ChartConfig {
