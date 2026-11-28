@@ -124,6 +124,55 @@ def test_test_dm_keeps_a_known_good_dm_state():
     assert state_update["dm_delivery.state"] == {"$nin": [rules.DM_STATE_OK, rules.DM_STATE_CONFIRMED]}
 
 
+class DeviceCollection:
+    """Just enough of a collection for push device upserts, keyed by _id."""
+
+    def __init__(self, docs=()):
+        self.docs = {doc["_id"]: dict(doc) for doc in docs}
+
+    def find_one_and_update(self, query, update, return_document=None):
+        doc = self.docs.get(query["_id"])
+        if doc is None or any(doc.get(k) != v for k, v in query.items()):
+            return None
+        doc.update(update["$set"])
+        return dict(doc)
+
+    def replace_one(self, query, document, upsert=False):
+        self.docs[query["_id"]] = dict(document)
+
+
+def _register_device(devices, user_id, now):
+    return reminder_db.upsert_push_subscription_sync(
+        {reminder_db.PUSH_SUBSCRIPTIONS: devices},
+        user_id=user_id,
+        endpoint="https://fcm.googleapis.com/fcm/send/abc",
+        p256dh="p",
+        auth="a",
+        key_id="k1",
+        label="Chrome on Windows",
+        now=now,
+    )
+
+
+def test_refreshing_a_device_keeps_its_history():
+    devices = DeviceCollection()
+    first = _register_device(devices, 7, at(10))
+    devices.docs[first["_id"]]["last_success_at"] = at(11)
+    again = _register_device(devices, 7, at(12))
+    assert again["created_at"] == at(10) and again["last_success_at"] == at(11)
+    assert again["last_seen_at"] == at(12)
+
+
+def test_device_taken_over_by_another_account_starts_fresh():
+    devices = DeviceCollection()
+    first = _register_device(devices, 7, at(10))
+    devices.docs[first["_id"]].update(last_success_at=at(11), last_failure_at=at(11))
+    taken = _register_device(devices, 8, at(12))
+    assert taken["user_id"] == 8 and taken["created_at"] == at(12)
+    assert "last_success_at" not in taken and "last_failure_at" not in taken
+    assert devices.docs[first["_id"]] == taken
+
+
 def test_revived_job_drops_what_its_cancelled_run_left_behind():
     job = rules.PlannedJob("7:100:1:15", 7, "100", rules.JOB_KIND_LEAD, 15, at(14), at(13, 45))
     update = reminder_db._revive_update(job, at(13))

@@ -866,24 +866,31 @@ def upsert_push_subscription_sync(
     label: str,
     now: datetime,
 ) -> dict[str, Any]:
-    """Register (or refresh) this browser's push subscription for a user."""
+    """Register (or refresh) this browser's push subscription for a user.
+
+    A browser that moves to another Discord account gets a fresh record, so the new owner
+    doesn't see the previous owner's added date or delivery history.
+    """
     device_id = rules.push_device_id(endpoint)
-    return db[PUSH_SUBSCRIPTIONS].find_one_and_update(
-        {"_id": device_id},
-        {
-            "$set": {
-                "user_id": user_id,
-                "endpoint": endpoint,
-                "keys": {"p256dh": p256dh, "auth": auth},
-                "key_id": key_id,
-                "label": label,
-                "last_seen_at": now,
-            },
-            "$setOnInsert": {"created_at": now},
-        },
-        upsert=True,
+    fields: dict[str, Any] = {
+        "user_id": user_id,
+        "endpoint": endpoint,
+        "keys": {"p256dh": p256dh, "auth": auth},
+        "key_id": key_id,
+        "label": label,
+        "last_seen_at": now,
+    }
+    collection = db[PUSH_SUBSCRIPTIONS]
+    refreshed = collection.find_one_and_update(
+        {"_id": device_id, "user_id": user_id},
+        {"$set": fields},
         return_document=ReturnDocument.AFTER,
     )
+    if refreshed is not None:
+        return refreshed
+    document = {"_id": device_id, **fields, "created_at": now}
+    collection.replace_one({"_id": device_id}, document, upsert=True)
+    return document
 
 
 def list_push_subscriptions_sync(db: Any, user_id: int) -> list[dict[str, Any]]:
