@@ -1,6 +1,5 @@
 import {
   Alert,
-  Anchor,
   Badge,
   Box,
   Button,
@@ -9,7 +8,6 @@ import {
   Group,
   Loader,
   MultiSelect,
-  NumberInput,
   Paper,
   SegmentedControl,
   Select,
@@ -17,44 +15,44 @@ import {
   Stack,
   Switch,
   Text,
-  TextInput,
   Title,
 } from '@mantine/core';
-import { useMediaQuery } from '@mantine/hooks';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { IconDownload, IconInfoCircle, IconX } from '@tabler/icons-react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type {
-  MRT_ColumnOrderState,
-  MRT_DensityState,
-} from 'mantine-react-table';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { MRT_ColumnOrderState, MRT_DensityState } from 'mantine-react-table';
 
+import { isTransientApiError, toApiError } from '@/api/errors';
 import { fetchNukeTargets } from '@/api/nukeTargets';
-import { fetchLiveNationScore } from '@/api/raids';
-import { getLinkedNation } from '@/api/auth';
 import { ErrorState, JumpToTableButton, NationIdField } from '@/components/common';
 import { NukeTargetsTable } from '@/components/nukeTargets/NukeTargetsTable';
-import { useNationId, useNukeTargetsSearchParams, useTablePersistence } from '@/hooks';
 import {
-  buildNukeTargetsDraftFromSearchParams,
+  DebouncedNumberInput,
+  PresetOrCustomFilterCard,
+  ResetLink,
+} from '@/components/raids/RaidsFilterControls';
+import {
+  useIsMobile,
+  useLinkedNation,
+  useLiveNationScore,
+  useNationId,
+  useNukeTargetsSearchParams,
+  useTablePersistence,
+} from '@/hooks';
+import {
   DEFAULT_NUKE_TARGETS_DRAFT,
   effectiveInactiveMinString,
+  loadInitialNukeTargetsDraft,
   NUKE_TARGETS_FILTER_STORAGE_KEY,
-  parseNukeTargetsFiltersStorage,
   serializeNukeTargetsFilters,
+  writeNukeTargetsDraftToSearchParams,
   type NukeTargetsDraftFilters,
 } from '@/lib/nukeTargetsDraftState';
 import { NUKE_TARGET_FILTER_DOCS, NUKE_TARGETS_PAGE_GUIDE } from '@/lib/nukeTargetsColumnDocs';
 import { parseNumericValue } from '@/lib/raidFilterParsing';
-import { warRangeQueryBounds } from '@/lib/warRange';
-import type { ApiError, NukeTarget } from '@/types';
-
-function parseNationId(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (/^\d+$/.test(trimmed)) return trimmed;
-  const match = trimmed.match(/id=(\d+)/i);
-  return match ? match[1] : null;
-}
+import { validScore } from '@/lib/raidsDraftState';
+import { MIN_QUERY_SCORE, warRangeQueryBounds } from '@/lib/warRange';
+import { normalizeNationId } from '@/utils/nationId';
 
 function parseOptionalBoolParam(sp: URLSearchParams, key: string): boolean | null {
   const val = sp.get(key);
@@ -62,98 +60,13 @@ function parseOptionalBoolParam(sp: URLSearchParams, key: string): boolean | nul
   return val === 'true' || val === '1';
 }
 
-function sortNukeTargets(
-  rows: NukeTarget[],
-  sortMode: NukeTargetsDraftFilters['sortMode']
-): NukeTarget[] {
-  const sorted = [...rows];
-  const net = (v: number | null | undefined) => v ?? -Infinity;
-  switch (sortMode) {
-    case 'simMissile':
-      sorted.sort((a, b) => net(b.simMissileNet) - net(a.simMissileNet));
-      break;
-    case 'nukeNet':
-      sorted.sort((a, b) => net(b.nukeNet) - net(a.nukeNet));
-      break;
-    case 'nukeDamage':
-      sorted.sort((a, b) => net(b.nukeDamage) - net(a.nukeDamage));
-      break;
-    case 'simNuke':
-    default:
-      sorted.sort((a, b) => net(b.simNukeNet) - net(a.simNukeNet));
-      break;
-  }
-  return sorted;
-}
-
-function nukeDraftsEqual(a: NukeTargetsDraftFilters, b: NukeTargetsDraftFilters): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
-const NUKE_TARGETS_FILTER_URL_KEYS = [
-  'alliance',
-  'allianceExclude',
-  'allianceMode',
-  'beige',
-  'maxWars',
-  'inactiveMinDays',
-  'minMaxInfra',
-  'minAvgInfra',
-  'hideVds',
-  'hideIronDome',
-  'minScore',
-  'maxScore',
-  'scoreMode',
-  'yourScore',
-  'sortMode',
-] as const;
-
-function writeNukeDraftToSearchParams(
-  prev: URLSearchParams,
-  draft: NukeTargetsDraftFilters
-): URLSearchParams {
-  const next = new URLSearchParams(prev);
-  NUKE_TARGETS_FILTER_URL_KEYS.forEach((k) => next.delete(k));
-
-  if (draft.allianceMode === 'exclude') {
-    next.set('allianceMode', 'exclude');
-    draft.allianceExclude.forEach((a) => {
-      if (a.trim()) next.append('allianceExclude', a.trim());
-    });
-  } else {
-    draft.alliance.forEach((a) => {
-      if (a.trim()) next.append('alliance', a.trim());
-    });
-  }
-
-  if (draft.beige === 'only') next.set('beige', 'true');
-  else if (draft.beige === 'hide') next.set('beige', 'false');
-  else if (draft.beige === 'all') next.set('beige', 'all');
-
-  if (draft.maxWars === 'all') next.set('maxWars', 'all');
-  else next.set('maxWars', draft.maxWars);
-
-  const inactive = effectiveInactiveMinString(draft);
-  if (inactive) next.set('inactiveMinDays', inactive);
-
-  if (draft.minMaxInfra) next.set('minMaxInfra', draft.minMaxInfra);
-  if (draft.minAvgInfra) next.set('minAvgInfra', draft.minAvgInfra);
-  if (draft.hideVds) next.set('hideVds', 'true');
-  if (draft.hideIronDome) next.set('hideIronDome', 'true');
-
-  if (draft.sortMode && draft.sortMode !== 'simNuke') next.set('sortMode', draft.sortMode);
-
-  if (draft.scoreMode === 'yours') {
-    next.set('scoreMode', 'yours');
-    if (draft.yourScore) next.set('yourScore', draft.yourScore);
-  } else {
-    if (draft.scoreMode) next.set('scoreMode', draft.scoreMode);
-    if (draft.minScore) next.set('minScore', draft.minScore);
-    if (draft.maxScore) next.set('maxScore', draft.maxScore);
-  }
-
-  return next;
-}
+const INACTIVE_OPTIONS = [
+  { value: '3', label: '3+ days' },
+  { value: '5', label: '5+ days' },
+  { value: '7', label: '7+ days' },
+  { value: '14', label: '14+ days' },
+  { value: '30', label: '30+ days' },
+];
 
 const NUKE_TARGETS_TABLE_DEFAULTS = {
   columnVisibility: {
@@ -218,286 +131,151 @@ const NUKE_TARGETS_TABLE_DEFAULTS = {
 
 export function NukeTargetsPage() {
   const [searchParams, setSearchParams] = useNukeTargetsSearchParams();
-  const { nationId: savedNationId, setNationId } = useNationId();
-  const isNarrowNationCard = useMediaQuery('(max-width: 36em)');
+  const { nationId: savedNationIdRaw, setNationId } = useNationId();
+  const savedNationId = normalizeNationId(savedNationIdRaw);
+  const isNarrowNationCard = useIsMobile();
 
-  const { data: linkedNationData, isFetched: linkedNationFetched } = useQuery({
-    queryKey: ['linkedNation'],
-    queryFn: async () => {
-      try {
-        return await getLinkedNation();
-      } catch {
-        return null;
-      }
-    },
-    retry: false,
-  });
+  const { data: linkedNationData } = useLinkedNation();
   const linkedNationId = linkedNationData?.linked
-    ? linkedNationData.nation_id
-      ? String(linkedNationData.nation_id)
-      : undefined
+    ? normalizeNationId(String(linkedNationData.nation_id ?? ''))
     : undefined;
+  const attackerNationIdParam = normalizeNationId(searchParams.get('attackerNationId'));
 
-  const attackerNationIdParam = searchParams.get('attackerNationId') || undefined;
-  const resolvedNationId = attackerNationIdParam || savedNationId || undefined;
-  const [draftNationId, setDraftNationId] = useState(resolvedNationId || '');
-  const [appliedNationId, setAppliedNationId] = useState(resolvedNationId || '');
-  const draftNationIdRef = useRef(draftNationId);
-  draftNationIdRef.current = draftNationId;
+  // The URL wins, then the saved nation; the linked nation fills an empty page when it arrives.
+  const [appliedNationId, setAppliedNationId] = useState<string | undefined>(
+    () => attackerNationIdParam ?? savedNationId
+  );
+  const appliedNationIdNum = appliedNationId ? Number(appliedNationId) : NaN;
+  const [nationInputError, setNationInputError] = useState<string | null>(null);
+  /** The user typed in the Nation ID field: a late linked-nation answer must not replace it. */
+  const nationIdTypedRef = useRef(false);
 
   useEffect(() => {
     if (attackerNationIdParam) {
-      const parsed = parseNationId(attackerNationIdParam) || attackerNationIdParam;
-      if (parsed !== appliedNationId) {
-        setAppliedNationId(parsed);
-        setDraftNationId(parsed);
-      }
+      setAppliedNationId(attackerNationIdParam);
       return;
     }
-
-    // Linked nation only prefills when applied + draft are empty — never overrides a saved id.
-    if (!appliedNationId && !draftNationIdRef.current) {
-      const fallback = linkedNationId || savedNationId;
-      if (fallback) {
-        setAppliedNationId(fallback);
-        setDraftNationId(fallback);
-        if (linkedNationId && !savedNationId) {
-          setNationId(linkedNationId);
-        }
-      }
-      return;
+    if (!appliedNationId && linkedNationId && !nationIdTypedRef.current) {
+      setAppliedNationId(linkedNationId);
+      if (!savedNationId) setNationId(linkedNationId);
     }
+  }, [attackerNationIdParam, linkedNationId, appliedNationId, savedNationId, setNationId]);
 
-    if (!appliedNationId && savedNationId) {
-      setAppliedNationId(savedNationId);
-      setDraftNationId(savedNationId);
-    }
-  }, [
-    attackerNationIdParam,
-    linkedNationId,
-    linkedNationFetched,
-    savedNationId,
-    appliedNationId,
-    setNationId,
-  ]);
-
-  const isTemporaryLinkedOverride = Boolean(
-    linkedNationId && appliedNationId && String(appliedNationId) !== String(linkedNationId)
-  );
-
-  const urlAttrition = parseOptionalBoolParam(searchParams, 'attrition');
-  const urlGuidingSatellite = parseOptionalBoolParam(searchParams, 'guidingSatellite');
   /**
-   * null = omit override (API uses the nation's real warpolicy / GS).
+   * null = omit override (API uses the nation's real Guiding Satellite project).
    * Setting a boolean (URL or user toggle) is what triggers a targets refetch.
+   * War policies don't change missile/nuke damage dealt, so there is no policy toggle.
    */
-  const [attritionOverride, setAttritionOverride] = useState<boolean | null>(urlAttrition);
-  const [guidingSatelliteOverride, setGuidingSatelliteOverride] = useState<boolean | null>(
-    urlGuidingSatellite
+  const [guidingSatelliteOverride, setGuidingSatelliteOverride] = useState<boolean | null>(() =>
+    parseOptionalBoolParam(searchParams, 'guidingSatellite')
   );
   const tableSectionRef = useRef<HTMLDivElement>(null);
 
+  // Read once at load: the URL, else storage. After that the draft owns the filters.
   const [draftFilters, setDraftFilters] = useState<NukeTargetsDraftFilters>(() =>
-    buildNukeTargetsDraftFromSearchParams(searchParams, resolvedNationId, '')
+    loadInitialNukeTargetsDraft(searchParams, attackerNationIdParam ?? savedNationId)
   );
-
-  const filtersRestoredRef = useRef(false);
-  /** Gates the targets query until localStorage/URL filter hydrate finishes (avoids a throwaway fetch). */
-  const [filtersReady, setFiltersReady] = useState(false);
-  /**
-   * After hydrating from localStorage, draft URL sync + persist effects must not run in the same
-   * passive effect pass as the restore: they would still see the pre-restore draft and overwrite
-   * the URL / localStorage with defaults.
-   */
-  const suppressDraftUrlSyncAndPersistRef = useRef(false);
-  /** Nation id we already auto-filled yourScore for — prevents score thrashing when overriding. */
-  const autofilledScoreNationRef = useRef<string | null>(null);
-  const searchParamsKey = useMemo(() => searchParams.toString(), [searchParams]);
-
-  useLayoutEffect(() => {
-    suppressDraftUrlSyncAndPersistRef.current = false;
-  });
+  /** The score last filled in for the applied nation; followed while the user hasn't edited it. */
+  const autofilledScoreRef = useRef<{ nationId: string; score: string } | null>(null);
 
   const {
     columnVisibility,
     setColumnVisibility,
     columnOrder,
     setColumnOrder,
-    density,
-    setDensity,
   } = useTablePersistence('nuke-targets', NUKE_TARGETS_TABLE_DEFAULTS);
 
+  const {
+    data: liveAttacker,
+    isError: liveScoreError,
+    isFetched: liveScoreFetched,
+  } = useLiveNationScore(appliedNationId);
+
+  const prevAppliedNationIdRef = useRef(appliedNationId);
   useEffect(() => {
-    if (filtersRestoredRef.current) return;
-    const nationKey = appliedNationId || savedNationId || undefined;
-    const hasUrlFilters = NUKE_TARGETS_FILTER_URL_KEYS.some((key) => {
-      if (key === 'alliance') return searchParams.getAll('alliance').some(Boolean);
-      if (key === 'allianceExclude') return searchParams.getAll('allianceExclude').some(Boolean);
-      return searchParams.get(key) !== null;
-    });
-    if (hasUrlFilters) {
-      filtersRestoredRef.current = true;
-      setFiltersReady(true);
-      return;
-    }
-
-    const stored = parseNukeTargetsFiltersStorage(
-      localStorage.getItem(NUKE_TARGETS_FILTER_STORAGE_KEY),
-      nationKey
+    const prev = prevAppliedNationIdRef.current;
+    if (prev === appliedNationId) return;
+    prevAppliedNationIdRef.current = appliedNationId;
+    // Only reset when switching between two concrete nations (not the first one loading).
+    if (!prev || !appliedNationId) return;
+    // New nation -> drop overrides so the first fetch uses the nation's own GS.
+    setGuidingSatelliteOverride(null);
+    autofilledScoreRef.current = null;
+    setDraftFilters((prevDraft) =>
+      prevDraft.scoreMode === 'yours' && prevDraft.yourScore
+        ? { ...prevDraft, yourScore: '' }
+        : prevDraft
     );
-    if (!stored) {
-      filtersRestoredRef.current = true;
-      setFiltersReady(true);
-      return;
-    }
+  }, [appliedNationId]);
 
-    suppressDraftUrlSyncAndPersistRef.current = true;
-    setDraftFilters(stored);
-    setSearchParams((prev) => writeNukeDraftToSearchParams(prev, stored), { replace: true });
-    filtersRestoredRef.current = true;
-    setFiltersReady(true);
-  }, [searchParams, setSearchParams, appliedNationId, savedNationId]);
-
-  // Keep draft UI aligned with URL on back/forward (and other external query changes).
-  useEffect(() => {
-    if (!filtersRestoredRef.current) return;
-    if (suppressDraftUrlSyncAndPersistRef.current) return;
-    const fromUrl = buildNukeTargetsDraftFromSearchParams(
-      searchParams,
-      appliedNationId || savedNationId || undefined,
-      ''
-    );
-    setDraftFilters((prev) => {
-      // Don't let a stale URL yourScore (e.g. linked nation) overwrite draft after
-      // we already autofilled for the applied/override nation.
-      let next = fromUrl;
-      if (
-        autofilledScoreNationRef.current &&
-        prev.scoreMode === 'yours' &&
-        prev.yourScore
-      ) {
-        next = {
-          ...fromUrl,
-          scoreMode: prev.scoreMode,
-          yourScore: prev.yourScore,
-          minScore: prev.minScore,
-          maxScore: prev.maxScore,
-        };
-      }
-      return nukeDraftsEqual(prev, next) ? prev : next;
-    });
-    // Only re-hydrate when the query string changes — not when nation id alone updates.
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- searchParamsKey tracks searchParams
-  }, [searchParamsKey]);
-
-  /** Active filters from URL (drives filteredTargets + API score bounds). */
-  const appliedFilters = useMemo(
-    () =>
-      buildNukeTargetsDraftFromSearchParams(
-        searchParams,
-        appliedNationId || savedNationId || undefined,
-        ''
-      ),
-    [searchParams, appliedNationId, savedNationId]
-  );
-
-  const appliedNationIdNum = appliedNationId ? parseInt(appliedNationId, 10) : NaN;
-  const { data: liveAttacker, isError: liveScoreError, isFetched: liveScoreFetched } = useQuery({
-    queryKey: ['live-nation-score', appliedNationId],
-    queryFn: () => fetchLiveNationScore(appliedNationIdNum),
-    enabled: Number.isFinite(appliedNationIdNum) && appliedNationIdNum > 0,
-    staleTime: 30_000,
-    refetchInterval: 60_000,
-    refetchOnWindowFocus: true,
-    retry: (failureCount, err) => {
-      const code = (err as { code?: string } | null)?.code;
-      if (code === 'RATE_LIMITED') return false;
-      return failureCount < 1;
-    },
-  });
-
-  const liveScoreForBounds =
-    liveAttacker != null &&
-    appliedNationId != null &&
-    String(liveAttacker.id) === String(appliedNationId) &&
-    Number.isFinite(liveAttacker.score)
-      ? liveAttacker.score
-      : null;
-
-  // Prefer draftFilters (updated synchronously on localStorage hydrate) over URL-derived
-  // appliedFilters so we don't fire a throwaway targets request before the router catches up.
-  const apiScoreBounds = useMemo(() => {
-    if (draftFilters.scoreMode === 'yours' && appliedNationId) {
-      const score = parseNumericValue(draftFilters.yourScore);
-      if (score > 0) {
-        return warRangeQueryBounds(score);
-      }
-      if (liveScoreForBounds != null && liveScoreForBounds > 0) {
-        return warRangeQueryBounds(liveScoreForBounds);
-      }
-    }
-    const min = parseNumericValue(draftFilters.minScore);
-    const max = parseNumericValue(draftFilters.maxScore);
-    return {
-      minScore: min > 0 ? min : 15,
-      maxScore: max > 0 ? max : undefined,
-    };
-  }, [draftFilters, appliedNationId, liveScoreForBounds]);
-
-  // Wait for this nation's score before fetching. A nation switch must not reuse the
-  // previous war-range (score-filtered API slices omit the attacker → false "not found").
-  // Exception: first visit (ref unset) with a hydrated yourScore from URL/localStorage.
-  // If live score fails, stop blocking so a default-bounds fetch can still resolve the attacker.
+  const yourScore = validScore(draftFilters.yourScore);
+  // Wait for this nation's live score before fetching: a stored or previous nation's score would
+  // be replaced as soon as it lands, and every list is a full server computation. If the live
+  // score fails, stop blocking: a default-range fetch can still find the attacker in the cache.
   const yoursScoreUnconfirmed =
     draftFilters.scoreMode === 'yours' &&
-    autofilledScoreNationRef.current !== appliedNationId;
-  const hasBootstrapYourScore =
-    autofilledScoreNationRef.current == null &&
-    parseNumericValue(draftFilters.yourScore) > 0;
-  const liveScoreFailed =
-    liveScoreFetched && (liveScoreError || liveAttacker == null);
-  const waitingForScoreBounds =
     !!appliedNationId &&
-    filtersReady &&
-    yoursScoreUnconfirmed &&
-    !hasBootstrapYourScore &&
-    !liveScoreFailed;
+    autofilledScoreRef.current?.nationId !== appliedNationId;
+  const liveScoreFailed = liveScoreFetched && (liveScoreError || liveAttacker == null);
+  const waitingForScoreBounds = yoursScoreUnconfirmed && !liveScoreFailed;
+  // 'Your score' with no usable score has no war range to ask for, unless the live score is
+  // unavailable: then the whole list (and the cached attacker in it) is the way forward.
+  const scoreReady =
+    draftFilters.scoreMode !== 'yours' || yourScore !== undefined || liveScoreFailed;
 
-  const targetsQueryEnabled = !!appliedNationId && filtersReady && !waitingForScoreBounds;
+  const apiScoreBounds = useMemo(() => {
+    if (draftFilters.scoreMode === 'yours') {
+      return yourScore !== undefined
+        ? warRangeQueryBounds(yourScore)
+        : { minScore: MIN_QUERY_SCORE, maxScore: undefined };
+    }
+    const min = validScore(draftFilters.minScore);
+    return {
+      minScore: Math.max(MIN_QUERY_SCORE, min ?? MIN_QUERY_SCORE),
+      maxScore: validScore(draftFilters.maxScore),
+    };
+  }, [draftFilters.scoreMode, draftFilters.minScore, draftFilters.maxScore, yourScore]);
 
-  const { data, error, isLoading, isFetching, refetch } = useQuery({
+  const targetsQueryEnabled = !!appliedNationId && scoreReady && !waitingForScoreBounds;
+
+  const { data, error, isLoading, isFetching, isPlaceholderData, refetch } = useQuery({
     queryKey: [
       'nuke-targets',
       appliedNationId,
       apiScoreBounds.minScore,
       apiScoreBounds.maxScore,
-      attritionOverride,
       guidingSatelliteOverride,
     ],
-    queryFn: () =>
-      fetchNukeTargets({
-        attackerNationId: appliedNationId ? Number(appliedNationId) : undefined,
-        minScore: apiScoreBounds.minScore,
-        maxScore: apiScoreBounds.maxScore,
-        vmode: false,
-        ...(attritionOverride !== null ? { attrition: attritionOverride } : {}),
-        ...(guidingSatelliteOverride !== null
-          ? { guidingSatellite: guidingSatelliteOverride }
-          : {}),
-      }),
+    queryFn: ({ signal }) =>
+      fetchNukeTargets(
+        {
+          attackerNationId: appliedNationIdNum,
+          minScore: apiScoreBounds.minScore,
+          maxScore: apiScoreBounds.maxScore,
+          vmode: false,
+          ...(guidingSatelliteOverride !== null
+            ? { guidingSatellite: guidingSatelliteOverride }
+            : {}),
+        },
+        signal
+      ),
     enabled: targetsQueryEnabled,
-    retry: false,
+    // Keep the current rows on screen (and the table mounted) while a new range loads.
+    placeholderData: keepPreviousData,
+    retry: (failureCount, err) => failureCount < 1 && isTransientApiError(err),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
-  const nationLoadPending =
-    !!appliedNationId &&
-    (!filtersReady || waitingForScoreBounds || (targetsQueryEnabled && isLoading));
+  /** Disabled while waiting for the new nation's score: loading, not "no data". */
+  const isInitialLoading =
+    !!appliedNationId && !data && (isLoading || waitingForScoreBounds || !scoreReady);
+  /** Rows on screen are from the previous range while the new one loads. */
+  const showUpdating = isFetching || (isPlaceholderData && waitingForScoreBounds);
 
-  /** Prefer live PnW score; only use API attacker when it matches the applied nation. */
+  /** Prefer the live PnW score; only use the API attacker when it matches the applied nation. */
   const cachedAttackerMatches =
-    data?.attacker != null &&
-    appliedNationId != null &&
-    String(data.attacker.id) === String(appliedNationId);
+    data?.attacker?.id != null && Number(data.attacker.id) === appliedNationIdNum;
   const effectiveAttackerScore =
     liveAttacker?.score ?? (cachedAttackerMatches ? data?.attacker?.score ?? null : null);
   const effectiveAttackerName =
@@ -506,114 +284,98 @@ export function NukeTargetsPage() {
   const effectiveAttackerScoreText =
     effectiveAttackerScore != null ? String(effectiveAttackerScore) : '';
 
-  const isInitialLoading = nationLoadPending;
-
-  /** Stay true across attrition/GS refetches; only reset when the applied nation changes. */
-  const [damageModsReadyFor, setDamageModsReadyFor] = useState<string | null>(null);
-  useEffect(() => {
-    setDamageModsReadyFor(null);
-  }, [appliedNationId]);
-  useEffect(() => {
-    if (
-      appliedNationId &&
-      data?.attacker &&
-      String(data.attacker.id) === String(appliedNationId)
-    ) {
-      setDamageModsReadyFor(appliedNationId);
-    }
-  }, [appliedNationId, data?.attacker]);
-  const hasDamageModOverrides =
-    attritionOverride !== null || guidingSatelliteOverride !== null;
+  // The switch starts from the nation's own Guiding Satellite, so it waits until that is known.
   const damageModsPending =
-    !!appliedNationId &&
-    !hasDamageModOverrides &&
-    damageModsReadyFor !== appliedNationId;
+    !!appliedNationId && guidingSatelliteOverride === null && !cachedAttackerMatches;
 
-  const attritionEnabled =
-    attritionOverride ?? data?.attacker?.warpolicy === 'Attrition';
-  const guidingSatelliteEnabled =
-    guidingSatelliteOverride ?? Boolean(data?.attacker?.guidingSatellite);
+  const nationHasGuidingSatellite = Boolean(cachedAttackerMatches && data?.attacker?.guidingSatellite);
+  const guidingSatelliteEnabled = guidingSatelliteOverride ?? nationHasGuidingSatellite;
 
   useEffect(() => {
     if (!appliedNationId) return;
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
-        if (attritionOverride === null) next.delete('attrition');
-        else next.set('attrition', attritionOverride ? 'true' : 'false');
+        // Links saved while the page had an Attrition toggle.
+        next.delete('attrition');
         if (guidingSatelliteOverride === null) next.delete('guidingSatellite');
         else next.set('guidingSatellite', guidingSatelliteOverride ? 'true' : 'false');
-        if (next.toString() === prev.toString()) return prev;
         return next;
       },
       { replace: true }
     );
-  }, [appliedNationId, attritionOverride, guidingSatelliteOverride, setSearchParams]);
+  }, [appliedNationId, guidingSatelliteOverride, setSearchParams]);
 
-  const prevAppliedNationIdRef = useRef(appliedNationId);
-  useEffect(() => {
-    const prev = prevAppliedNationIdRef.current;
-    if (prev === appliedNationId) return;
-    prevAppliedNationIdRef.current = appliedNationId;
-    // New nation → drop overrides so the first fetch uses DB warpolicy / GS.
-    setAttritionOverride(null);
-    setGuidingSatelliteOverride(null);
-    // Only clear score when switching between two concrete nations (not initial hydrate).
-    if (!prev || !appliedNationId) return;
-    autofilledScoreNationRef.current = null;
-    setDraftFilters((prevDraft) =>
-      prevDraft.scoreMode === 'yours' && prevDraft.yourScore
-        ? { ...prevDraft, yourScore: '' }
-        : prevDraft
-    );
-  }, [appliedNationId]);
-
+  // Auto-fill yourScore from the live score (else a matching cached one), and keep following
+  // it while the field still holds the filled-in value.
   useEffect(() => {
     if (!appliedNationId) {
-      autofilledScoreNationRef.current = null;
-      setDraftFilters((prev) => (prev.scoreMode !== 'yours' ? prev : { ...prev, scoreMode: 'custom' }));
+      autofilledScoreRef.current = null;
+      setDraftFilters((prev) => (prev.scoreMode === 'yours' ? { ...prev, scoreMode: 'custom' } : prev));
       return;
     }
 
-    if (autofilledScoreNationRef.current === appliedNationId) return;
-
-    const liveMatches =
-      liveAttacker != null && String(liveAttacker.id) === String(appliedNationId);
-    const liveFailed = liveScoreFetched && (liveScoreError || liveAttacker == null);
-
+    const liveMatches = liveAttacker != null && Number(liveAttacker.id) === appliedNationIdNum;
     let score: number | null = null;
     if (liveMatches) {
       score = liveAttacker.score;
-    } else if (liveFailed && cachedAttackerMatches) {
+    } else if (liveScoreFailed && cachedAttackerMatches) {
       score = data?.attacker?.score ?? null;
-    } else {
-      return;
     }
     if (score == null || !Number.isFinite(Number(score))) return;
-
     const s = String(score);
-    autofilledScoreNationRef.current = appliedNationId;
+    const sameAs = (text: string, other: string) =>
+      text === other ||
+      (validScore(text) !== undefined && Math.abs(Number(text) - Number(other)) < 0.005);
+
+    const filled = autofilledScoreRef.current;
+    if (filled?.nationId === appliedNationId) {
+      if (filled.score === s) return;
+      autofilledScoreRef.current = { nationId: appliedNationId, score: s };
+      // The score changed in game: move the war range with it unless the user typed their own.
+      setDraftFilters((prev) =>
+        sameAs(prev.yourScore, filled.score) ? { ...prev, yourScore: s } : prev
+      );
+      return;
+    }
+
+    autofilledScoreRef.current = { nationId: appliedNationId, score: s };
     setDraftFilters((prev) => {
-      const sameScore =
-        prev.yourScore === s ||
-        (prev.yourScore !== '' &&
-          Number.isFinite(Number(prev.yourScore)) &&
-          Math.abs(Number(prev.yourScore) - Number(score)) < 0.005);
+      const sameScore = sameAs(prev.yourScore, s);
       if (prev.scoreMode === 'custom' && (prev.minScore || prev.maxScore)) {
-        if (sameScore) return prev;
-        return { ...prev, yourScore: s };
+        return sameScore ? prev : { ...prev, yourScore: s };
       }
       if (prev.scoreMode === 'yours' && sameScore) return prev;
       return { ...prev, yourScore: s, scoreMode: 'yours' };
     });
   }, [
     appliedNationId,
+    appliedNationIdNum,
     liveAttacker,
-    liveScoreError,
-    liveScoreFetched,
+    liveScoreFailed,
     cachedAttackerMatches,
     data?.attacker?.score,
   ]);
+
+  // The draft drives the URL and storage.
+  useEffect(() => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        writeNukeTargetsDraftToSearchParams(next, draftFilters);
+        return next;
+      },
+      { replace: true }
+    );
+  }, [draftFilters, setSearchParams]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(NUKE_TARGETS_FILTER_STORAGE_KEY, serializeNukeTargetsFilters(draftFilters));
+    } catch (error) {
+      console.warn('Failed to persist nuke targets filters', error);
+    }
+  }, [draftFilters]);
 
   const allianceOptions = useMemo(() => {
     const names = new Set<string>();
@@ -622,96 +384,75 @@ export function NukeTargetsPage() {
     });
     draftFilters.alliance.forEach((n) => names.add(n));
     draftFilters.allianceExclude.forEach((n) => names.add(n));
-    return [...names].sort().map((n) => ({ value: n, label: n }));
+    return [...names].sort((a, b) => a.localeCompare(b)).map((n) => ({ value: n, label: n }));
   }, [data?.targets, draftFilters.alliance, draftFilters.allianceExclude]);
 
   const filteredTargets = useMemo(() => {
-    let rows = [...(data?.targets ?? [])];
+    const f = draftFilters;
+    const maxWars = f.maxWars === 'all' ? null : Number(f.maxWars);
+    const inactiveMin = effectiveInactiveMinString(f);
+    const minDays = inactiveMin ? parseNumericValue(inactiveMin) : 0;
+    const exclude =
+      f.allianceMode === 'exclude' && f.allianceExclude.length
+        ? new Set(f.allianceExclude.map((a) => a.toLowerCase()))
+        : null;
+    const include =
+      f.allianceMode === 'include' && f.alliance.length
+        ? new Set(f.alliance.map((a) => a.toLowerCase()))
+        : null;
+    const minMaxInfra = parseNumericValue(f.minMaxInfra);
+    const minAvgInfra = parseNumericValue(f.minAvgInfra);
 
-    if (appliedFilters.beige === 'only') {
-      rows = rows.filter((r) => r.beigeTurns > 0);
-    } else if (appliedFilters.beige === 'hide') {
-      rows = rows.filter((r) => r.beigeTurns <= 0);
-    }
-
-    if (appliedFilters.maxWars !== 'all') {
-      const maxWars = Number(appliedFilters.maxWars);
-      rows = rows.filter((r) => r.defSlots <= maxWars);
-    }
-
-    const inactiveMin = effectiveInactiveMinString(appliedFilters);
-    if (inactiveMin) {
-      const minDays = parseNumericValue(inactiveMin);
-      rows = rows.filter((r) => r.daysInactive >= minDays);
-    }
-
-    if (appliedFilters.allianceMode === 'exclude' && appliedFilters.allianceExclude.length) {
-      const exclude = new Set(appliedFilters.allianceExclude.map((a) => a.toLowerCase()));
-      rows = rows.filter((r) => !exclude.has(r.allianceName.toLowerCase()));
-    } else if (appliedFilters.allianceMode === 'include' && appliedFilters.alliance.length) {
-      const include = new Set(appliedFilters.alliance.map((a) => a.toLowerCase()));
-      rows = rows.filter((r) => include.has(r.allianceName.toLowerCase()));
-    }
-
-    const minMaxInfra = parseNumericValue(appliedFilters.minMaxInfra);
-    if (minMaxInfra > 0) {
-      rows = rows.filter((r) => (r.maxInfra ?? 0) >= minMaxInfra);
-    }
-
-    const minAvgInfra = parseNumericValue(appliedFilters.minAvgInfra);
-    if (minAvgInfra > 0) {
-      rows = rows.filter((r) => (r.avgInfra ?? 0) >= minAvgInfra);
-    }
-
-    if (appliedFilters.hideVds) {
-      rows = rows.filter((r) => !r.vds);
-    }
-    if (appliedFilters.hideIronDome) {
-      rows = rows.filter((r) => !r.ironDome);
-    }
-
-    return sortNukeTargets(rows, appliedFilters.sortMode);
-  }, [data?.targets, appliedFilters]);
-
-  useEffect(() => {
-    if (!filtersRestoredRef.current) return;
-    if (suppressDraftUrlSyncAndPersistRef.current) return;
-
-    setSearchParams(
-      (prev) => {
-        const next = writeNukeDraftToSearchParams(prev, draftFilters);
-        if (next.toString() === prev.toString()) return prev;
-        return next;
-      },
-      { replace: true }
-    );
-    try {
-      localStorage.setItem(
-        NUKE_TARGETS_FILTER_STORAGE_KEY,
-        serializeNukeTargetsFilters(draftFilters)
-      );
-    } catch (error) {
-      console.warn('Failed to persist nuke targets filters', error);
-    }
-  }, [draftFilters, setSearchParams]);
+    return (data?.targets ?? []).filter((r) => {
+      if (f.beige === 'only' && !(r.beigeTurns > 0)) return false;
+      if (f.beige === 'hide' && r.beigeTurns > 0) return false;
+      if (maxWars !== null && r.defSlots > maxWars) return false;
+      if (minDays > 0 && r.daysInactive < minDays) return false;
+      const alliance = r.allianceName.toLowerCase();
+      if (exclude && exclude.has(alliance)) return false;
+      if (include && !include.has(alliance)) return false;
+      if (minMaxInfra > 0 && (r.maxInfra ?? 0) < minMaxInfra) return false;
+      if (minAvgInfra > 0 && (r.avgInfra ?? 0) < minAvgInfra) return false;
+      if (f.hideVds && r.vds) return false;
+      if (f.hideIronDome && r.ironDome) return false;
+      return true;
+    });
+  }, [data?.targets, draftFilters]);
 
   const resetFilters = useCallback(() => {
-    const nationScore = effectiveAttackerScoreText;
-    const defaults = DEFAULT_NUKE_TARGETS_DRAFT({
-      scoreMode: appliedNationId ? 'yours' : 'custom',
-      yourScore: nationScore,
-    });
-    setDraftFilters(defaults);
-    setSearchParams((prev) => writeNukeDraftToSearchParams(prev, defaults), { replace: true });
-    try {
-      localStorage.removeItem(NUKE_TARGETS_FILTER_STORAGE_KEY);
-    } catch (error) {
-      console.warn('Failed to clear nuke targets filter storage', error);
-    }
-  }, [appliedNationId, effectiveAttackerScoreText, setSearchParams]);
+    setDraftFilters(
+      DEFAULT_NUKE_TARGETS_DRAFT({
+        scoreMode: appliedNationId ? 'yours' : 'custom',
+        yourScore: effectiveAttackerScoreText,
+      })
+    );
+  }, [appliedNationId, effectiveAttackerScoreText]);
 
-  const attackerPolicy = data?.attacker?.warpolicy || '';
-  const targetsError = error as unknown as ApiError | null;
+  const applyNation = useCallback(
+    (nationId: string) => {
+      setAppliedNationId(nationId);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set('attackerNationId', nationId);
+          return next;
+        },
+        { replace: true }
+      );
+    },
+    [setSearchParams]
+  );
+
+  const patchDraft = (patch: Partial<NukeTargetsDraftFilters>) =>
+    setDraftFilters((prev) => ({ ...prev, ...patch }));
+
+  const scoreIsDefault =
+    draftFilters.scoreMode === (appliedNationId ? 'yours' : 'custom') &&
+    draftFilters.yourScore === effectiveAttackerScoreText &&
+    !draftFilters.minScore &&
+    !draftFilters.maxScore;
+
+  const attackerPolicy = cachedAttackerMatches ? data?.attacker?.warpolicy || '' : '';
 
   return (
     <Container size="xl" py="md">
@@ -737,7 +478,7 @@ export function NukeTargetsPage() {
               </Group>
               {(effectiveAttackerName || effectiveAttackerScore != null) &&
                 appliedNationId &&
-                (!nationLoadPending || liveAttacker) && (
+                (!isInitialLoading || liveAttacker) && (
                 <Group
                   gap="xs"
                   wrap="wrap"
@@ -770,35 +511,31 @@ export function NukeTargetsPage() {
               label="Nation ID"
               placeholder="Nation ID or link"
               size="sm"
-              value={appliedNationId || draftNationId || ''}
+              value={appliedNationId ?? ''}
               disableWhenUnchanged
+              onEdit={() => {
+                nationIdTypedRef.current = true;
+              }}
               onSubmit={(raw) => {
-                const parsed = parseNationId(raw);
-                if (parsed) {
-                  setAppliedNationId(parsed);
-                  setDraftNationId(parsed);
-                  // Page-only override — keep localStorage / linked home nation for restore.
-                  setAttritionOverride(null);
-                  setGuidingSatelliteOverride(null);
-                  setSearchParams(
-                    (prev) => {
-                      const next = new URLSearchParams(prev);
-                      next.set('attackerNationId', parsed);
-                      next.delete('attrition');
-                      next.delete('guidingSatellite');
-                      return next;
-                    },
-                    { replace: true }
-                  );
+                const nationId = normalizeNationId(raw);
+                if (!nationId) {
+                  setNationInputError('Enter a nation ID or a link to a nation.');
+                  return;
                 }
+                setNationInputError(null);
+                applyNation(nationId);
+                // Remember it for users with no saved or linked nation; for everyone else this
+                // stays a page-only override of their home nation.
+                if (!savedNationId && !linkedNationId) setNationId(nationId);
               }}
               buttonLabel="Load Nation"
               buttonIcon={<IconDownload size={14} />}
-              loading={nationLoadPending}
+              loading={(isLoading || waitingForScoreBounds) && !!appliedNationId}
               inputProps={{ style: { maxWidth: 260 } }}
+              errorMessage={nationInputError}
               warningMessage={data?.warning || null}
             />
-            {isTemporaryLinkedOverride && (
+            {linkedNationId && appliedNationId && appliedNationId !== linkedNationId && (
               <Alert color="yellow" variant="light" title="Temporary Override" mt="sm">
                 <Stack gap="sm">
                   <Text size="sm">
@@ -810,22 +547,8 @@ export function NukeTargetsPage() {
                     color="yellow"
                     w="fit-content"
                     onClick={() => {
-                      if (!linkedNationId) return;
-                      setAppliedNationId(linkedNationId);
-                      setDraftNationId(linkedNationId);
+                      applyNation(linkedNationId);
                       setNationId(linkedNationId);
-                      setAttritionOverride(null);
-                      setGuidingSatelliteOverride(null);
-                      setSearchParams(
-                        (prev) => {
-                          const next = new URLSearchParams(prev);
-                          next.set('attackerNationId', linkedNationId);
-                          next.delete('attrition');
-                          next.delete('guidingSatellite');
-                          return next;
-                        },
-                        { replace: true }
-                      );
                     }}
                   >
                     Use linked nation
@@ -841,21 +564,16 @@ export function NukeTargetsPage() {
                 {NUKE_TARGET_FILTER_DOCS.damageMods}
               </Text>
               <Switch
-                label="Attrition war policy"
-                description="+10% infrastructure damage dealt with missiles and nukes."
-                checked={Boolean(attritionEnabled)}
-                disabled={!appliedNationId || damageModsPending}
-                onChange={(event) => {
-                  setAttritionOverride(event.currentTarget.checked);
-                }}
-              />
-              <Switch
                 label="Guiding Satellite"
                 description="+20% missile and nuke infrastructure damage."
-                checked={Boolean(guidingSatelliteEnabled)}
+                checked={guidingSatelliteEnabled}
                 disabled={!appliedNationId || damageModsPending}
                 onChange={(event) => {
-                  setGuidingSatelliteOverride(event.currentTarget.checked);
+                  const checked = event.currentTarget.checked;
+                  // Back to the nation's own setting: reuse that list instead of a new override.
+                  setGuidingSatelliteOverride(
+                    cachedAttackerMatches && checked === nationHasGuidingSatellite ? null : checked
+                  );
                 }}
               />
             </Stack>
@@ -908,31 +626,17 @@ export function NukeTargetsPage() {
                       <Text size="sm" fw={600}>
                         Score Range
                       </Text>
-                      {(() => {
-                        const defaultMode = appliedNationId ? 'yours' : 'custom';
-                        const defaultScore = effectiveAttackerScoreText;
-                        const isDefault =
-                          draftFilters.scoreMode === defaultMode &&
-                          draftFilters.yourScore === defaultScore &&
-                          !draftFilters.minScore &&
-                          !draftFilters.maxScore;
-                        return !isDefault;
-                      })() && (
-                        <Anchor
-                          size="xs"
-                          onClick={() => {
-                            const nationScore = effectiveAttackerScoreText;
-                            setDraftFilters((prev) => ({
-                              ...prev,
+                      {!scoreIsDefault && (
+                        <ResetLink
+                          onClick={() =>
+                            patchDraft({
                               scoreMode: appliedNationId ? 'yours' : 'custom',
-                              yourScore: nationScore,
+                              yourScore: effectiveAttackerScoreText,
                               minScore: '',
                               maxScore: '',
-                            }));
-                          }}
-                        >
-                          reset
-                        </Anchor>
+                            })
+                          }
+                        />
                       )}
                     </Group>
                     <Text size="xs" c="dimmed">
@@ -940,6 +644,7 @@ export function NukeTargetsPage() {
                     </Text>
                     <Select
                       size="sm"
+                      allowDeselect={false}
                       data={[
                         { value: 'custom', label: 'Custom min/max' },
                         {
@@ -949,19 +654,15 @@ export function NukeTargetsPage() {
                         },
                       ]}
                       value={draftFilters.scoreMode}
-                      onChange={(v) =>
-                        setDraftFilters((p) => ({ ...p, scoreMode: v || 'custom' }))
-                      }
+                      onChange={(v) => patchDraft({ scoreMode: v === 'yours' ? 'yours' : 'custom' })}
                     />
                     {draftFilters.scoreMode === 'yours' ? (
-                      <NumberInput
+                      <DebouncedNumberInput
                         size="sm"
                         label="Your score"
                         placeholder={appliedNationId ? 'Auto-filled from nation' : 'Set nation above'}
                         value={draftFilters.yourScore}
-                        onChange={(v) =>
-                          setDraftFilters((p) => ({ ...p, yourScore: String(v ?? '') }))
-                        }
+                        onCommit={(v) => patchDraft({ yourScore: v })}
                         min={0}
                         step={0.01}
                         disabled={!appliedNationId}
@@ -969,27 +670,23 @@ export function NukeTargetsPage() {
                     ) : (
                       <Grid gutter="sm">
                         <Grid.Col span={6}>
-                          <NumberInput
+                          <DebouncedNumberInput
                             size="sm"
                             label="Min score"
                             placeholder="Min"
                             value={draftFilters.minScore}
-                            onChange={(v) =>
-                              setDraftFilters((p) => ({ ...p, minScore: String(v ?? '') }))
-                            }
+                            onCommit={(v) => patchDraft({ minScore: v })}
                             min={0}
                             step={0.1}
                           />
                         </Grid.Col>
                         <Grid.Col span={6}>
-                          <NumberInput
+                          <DebouncedNumberInput
                             size="sm"
                             label="Max score"
                             placeholder="Max"
                             value={draftFilters.maxScore}
-                            onChange={(v) =>
-                              setDraftFilters((p) => ({ ...p, maxScore: String(v ?? '') }))
-                            }
+                            onCommit={(v) => patchDraft({ maxScore: v })}
                             min={0}
                             step={0.1}
                           />
@@ -1010,19 +707,11 @@ export function NukeTargetsPage() {
                       {(draftFilters.alliance.length > 0 ||
                         draftFilters.allianceExclude.length > 0 ||
                         draftFilters.allianceMode === 'exclude') && (
-                        <Anchor
-                          size="xs"
+                        <ResetLink
                           onClick={() =>
-                            setDraftFilters((p) => ({
-                              ...p,
-                              allianceMode: 'include',
-                              alliance: [],
-                              allianceExclude: [],
-                            }))
+                            patchDraft({ allianceMode: 'include', alliance: [], allianceExclude: [] })
                           }
-                        >
-                          reset
-                        </Anchor>
+                        />
                       )}
                     </Group>
                     <SegmentedControl
@@ -1094,14 +783,7 @@ export function NukeTargetsPage() {
                         Infrastructure
                       </Text>
                       {(draftFilters.minMaxInfra || draftFilters.minAvgInfra) && (
-                        <Anchor
-                          size="xs"
-                          onClick={() =>
-                            setDraftFilters((p) => ({ ...p, minMaxInfra: '', minAvgInfra: '' }))
-                          }
-                        >
-                          reset
-                        </Anchor>
+                        <ResetLink onClick={() => patchDraft({ minMaxInfra: '', minAvgInfra: '' })} />
                       )}
                     </Group>
                     <Text size="xs" c="dimmed">
@@ -1109,26 +791,22 @@ export function NukeTargetsPage() {
                     </Text>
                     <Grid gutter="sm">
                       <Grid.Col span={6}>
-                        <NumberInput
+                        <DebouncedNumberInput
                           size="sm"
                           label="Min best-city infra"
                           placeholder="No min"
                           value={draftFilters.minMaxInfra}
-                          onChange={(v) =>
-                            setDraftFilters((p) => ({ ...p, minMaxInfra: String(v ?? '') }))
-                          }
+                          onCommit={(v) => patchDraft({ minMaxInfra: v })}
                           min={0}
                         />
                       </Grid.Col>
                       <Grid.Col span={6}>
-                        <NumberInput
+                        <DebouncedNumberInput
                           size="sm"
                           label="Min avg city infra"
                           placeholder="No min"
                           value={draftFilters.minAvgInfra}
-                          onChange={(v) =>
-                            setDraftFilters((p) => ({ ...p, minAvgInfra: String(v ?? '') }))
-                          }
+                          onCommit={(v) => patchDraft({ minAvgInfra: v })}
                           min={0}
                         />
                       </Grid.Col>
@@ -1145,14 +823,7 @@ export function NukeTargetsPage() {
                         Defense Projects
                       </Text>
                       {(draftFilters.hideVds || draftFilters.hideIronDome) && (
-                        <Anchor
-                          size="xs"
-                          onClick={() =>
-                            setDraftFilters((p) => ({ ...p, hideVds: false, hideIronDome: false }))
-                          }
-                        >
-                          reset
-                        </Anchor>
+                        <ResetLink onClick={() => patchDraft({ hideVds: false, hideIronDome: false })} />
                       )}
                     </Group>
                     <Text size="xs" c="dimmed">
@@ -1162,17 +833,13 @@ export function NukeTargetsPage() {
                       size="sm"
                       label="Hide VDS targets"
                       checked={draftFilters.hideVds}
-                      onChange={(e) =>
-                        setDraftFilters((p) => ({ ...p, hideVds: e.currentTarget.checked }))
-                      }
+                      onChange={(e) => patchDraft({ hideVds: e.currentTarget.checked })}
                     />
                     <Switch
                       size="sm"
                       label="Hide Iron Dome targets"
                       checked={draftFilters.hideIronDome}
-                      onChange={(e) =>
-                        setDraftFilters((p) => ({ ...p, hideIronDome: e.currentTarget.checked }))
-                      }
+                      onChange={(e) => patchDraft({ hideIronDome: e.currentTarget.checked })}
                     />
                   </Stack>
                 </Paper>
@@ -1186,12 +853,7 @@ export function NukeTargetsPage() {
                         Beige Status
                       </Text>
                       {draftFilters.beige !== 'hide' && (
-                        <Anchor
-                          size="xs"
-                          onClick={() => setDraftFilters((p) => ({ ...p, beige: 'hide' }))}
-                        >
-                          reset
-                        </Anchor>
+                        <ResetLink onClick={() => patchDraft({ beige: 'hide' })} />
                       )}
                     </Group>
                     <Text size="xs" c="dimmed">
@@ -1199,6 +861,7 @@ export function NukeTargetsPage() {
                     </Text>
                     <Select
                       size="sm"
+                      allowDeselect={false}
                       data={[
                         { value: 'all', label: 'Show all nations' },
                         { value: 'only', label: 'Only beige nations' },
@@ -1206,10 +869,7 @@ export function NukeTargetsPage() {
                       ]}
                       value={draftFilters.beige}
                       onChange={(v) =>
-                        setDraftFilters((p) => ({
-                          ...p,
-                          beige: (v as NukeTargetsDraftFilters['beige']) || 'all',
-                        }))
+                        patchDraft({ beige: (v as NukeTargetsDraftFilters['beige']) || 'all' })
                       }
                     />
                   </Stack>
@@ -1224,12 +884,7 @@ export function NukeTargetsPage() {
                         Defensive Wars
                       </Text>
                       {draftFilters.maxWars !== '2' && (
-                        <Anchor
-                          size="xs"
-                          onClick={() => setDraftFilters((p) => ({ ...p, maxWars: '2' }))}
-                        >
-                          reset
-                        </Anchor>
+                        <ResetLink onClick={() => patchDraft({ maxWars: '2' })} />
                       )}
                     </Group>
                     <Text size="xs" c="dimmed">
@@ -1238,6 +893,7 @@ export function NukeTargetsPage() {
                     <Group gap="xs" align="center" wrap="nowrap">
                       <Select
                         size="sm"
+                        allowDeselect={false}
                         style={{ flex: 1, minWidth: 120 }}
                         data={[
                           { value: 'all', label: 'Any' },
@@ -1246,7 +902,7 @@ export function NukeTargetsPage() {
                           { value: '2', label: '2' },
                         ]}
                         value={draftFilters.maxWars}
-                        onChange={(v) => setDraftFilters((p) => ({ ...p, maxWars: v || 'all' }))}
+                        onChange={(v) => patchDraft({ maxWars: v || 'all' })}
                       />
                       <Text size="sm" c="dimmed">
                         active wars
@@ -1257,86 +913,27 @@ export function NukeTargetsPage() {
               </Grid.Col>
 
               <Grid.Col span={{ base: 12, sm: 6, md: 4, lg: 4 }}>
-                <Paper withBorder radius="sm" p="sm">
-                  <Stack gap={6}>
-                    <Group gap="xs" justify="space-between">
-                      <Text size="sm" fw={600}>
-                        Inactivity
-                      </Text>
-                      {draftFilters.inactiveMode !== 'none' && (
-                        <Anchor
-                          size="xs"
-                          onClick={() =>
-                            setDraftFilters((p) => ({
-                              ...p,
-                              inactiveMode: 'none',
-                              inactivePreset: '3',
-                              inactiveCustom: '',
-                            }))
-                          }
-                        >
-                          reset
-                        </Anchor>
-                      )}
-                    </Group>
-                    <Text size="xs" c="dimmed">
-                      {NUKE_TARGET_FILTER_DOCS.inactivity}
-                    </Text>
-                    <Select
-                      size="sm"
-                      data={[
-                        { value: 'none', label: 'No minimum' },
-                        { value: '3', label: '3+ days' },
-                        { value: '5', label: '5+ days' },
-                        { value: '7', label: '7+ days' },
-                        { value: '14', label: '14+ days' },
-                        { value: '30', label: '30+ days' },
-                        { value: 'custom', label: 'Custom min days' },
-                      ]}
-                      value={
-                        draftFilters.inactiveMode === 'custom'
-                          ? 'custom'
-                          : draftFilters.inactiveMode === 'none'
-                            ? 'none'
-                            : draftFilters.inactivePreset
-                      }
-                      onChange={(val) => {
-                        if (!val || val === 'none') {
-                          setDraftFilters((p) => ({
-                            ...p,
-                            inactiveMode: 'none',
-                            inactivePreset: '3',
-                            inactiveCustom: '',
-                          }));
-                        } else if (val === 'custom') {
-                          setDraftFilters((p) => ({
-                            ...p,
-                            inactiveMode: 'custom',
-                            inactivePreset: '3',
-                            inactiveCustom: p.inactiveCustom || '',
-                          }));
-                        } else {
-                          setDraftFilters((p) => ({
-                            ...p,
-                            inactiveMode: 'preset',
-                            inactivePreset: val,
-                            inactiveCustom: '',
-                          }));
-                        }
-                      }}
-                    />
-                    {draftFilters.inactiveMode === 'custom' && (
-                      <TextInput
-                        size="sm"
-                        placeholder="e.g. 10 or 10k"
-                        value={draftFilters.inactiveCustom}
-                        onChange={(e) =>
-                          setDraftFilters((p) => ({ ...p, inactiveCustom: e.currentTarget.value }))
-                        }
-                      />
-                    )}
-                  </Stack>
-                </Paper>
+                <PresetOrCustomFilterCard
+                  title="Inactivity"
+                  description={NUKE_TARGET_FILTER_DOCS.inactivity}
+                  noneValue="none"
+                  defaultPreset="3"
+                  options={INACTIVE_OPTIONS}
+                  customLabel="Custom min days"
+                  placeholder="e.g. 10 or 10k"
+                  value={{
+                    mode: draftFilters.inactiveMode,
+                    preset: draftFilters.inactivePreset,
+                    custom: draftFilters.inactiveCustom,
+                  }}
+                  onChange={(next) =>
+                    patchDraft({
+                      inactiveMode: next.mode,
+                      inactivePreset: next.preset,
+                      inactiveCustom: next.custom,
+                    })
+                  }
+                />
               </Grid.Col>
             </Grid>
 
@@ -1347,7 +944,7 @@ export function NukeTargetsPage() {
                 variant="light"
                 color="gray"
                 size="sm"
-                disabled={nationLoadPending}
+                disabled={isInitialLoading}
               >
                 Reset All
               </Button>
@@ -1383,15 +980,28 @@ export function NukeTargetsPage() {
               Load your nation above to view the target table with damage calculations.
             </Text>
           </Paper>
-        ) : targetsError ? (
+        ) : error && !data ? (
           <ErrorState
             title="Failed to load nuke targets"
-            message={targetsError.message || 'An unexpected error occurred'}
+            message={toApiError(error).message || 'An unexpected error occurred'}
             onRetry={() => refetch()}
           />
         ) : (
           <Box pos="relative">
-            {isFetching && !isInitialLoading && (
+            {error ? (
+              <Alert color="red" variant="light" mb="sm" title="Couldn't refresh the targets">
+                <Group justify="space-between" wrap="wrap" gap="xs">
+                  <Text size="sm">
+                    {toApiError(error).message || 'An unexpected error occurred'} Showing the last
+                    loaded list.
+                  </Text>
+                  <Button size="xs" variant="light" color="red" onClick={() => refetch()}>
+                    Retry
+                  </Button>
+                </Group>
+              </Alert>
+            ) : null}
+            {showUpdating && !isInitialLoading && (
               <Box
                 pos="absolute"
                 top={0}
@@ -1432,10 +1042,8 @@ export function NukeTargetsPage() {
                 attackerNationId={appliedNationId}
                 columnVisibility={columnVisibility}
                 columnOrder={columnOrder}
-                density={density}
                 onColumnVisibilityChange={setColumnVisibility}
                 onColumnOrderChange={setColumnOrder}
-                onDensityChange={setDensity}
               />
             ) : null}
           </Box>

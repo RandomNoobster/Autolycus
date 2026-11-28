@@ -30,6 +30,7 @@ import {
   SimpleGrid,
 } from '@mantine/core';
 import { useForm } from '@mantine/form';
+import { useQuery } from '@tanstack/react-query';
 import {
   IconInfoCircle,
   IconDownload,
@@ -37,65 +38,65 @@ import {
   IconArrowDownRight,
   IconArrowUpRight,
 } from '@tabler/icons-react';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
 
 import { fetchNationData, fetchBuilds, fetchGameData } from '@/api/builds';
-import { getLinkedNation } from '@/api/auth';
 import { BuildsGrid } from '@/components/builds';
 import { ResourceIcon, NationIdField } from '@/components/common';
 import type { BuildConfiguration, BuildsResponse, ResourceType, Continent } from '@/types';
-import type { GameDataResponse } from '@/types/gameData';
 import { CONTINENTS, getContinentRawResources, isResourceValid } from '@/utils/continents';
 import { formatNumber } from '@/utils';
+import { normalizeNationId } from '@/utils/nationId';
 import { useNationId } from '@/hooks';
+import { useLinkedNation } from '@/hooks/useLinkedNation';
 
 const DISABLE_POPULATION_INCOME_STORAGE_KEY = 'autolycus-builds-disable-pop-income-v1';
 
+function readDisablePopulationIncome(): boolean {
+  try {
+    return window.localStorage.getItem(DISABLE_POPULATION_INCOME_STORAGE_KEY) === 'true';
+  } catch {
+    return false; // storage blocked: use the default
+  }
+}
+
 export function BuildsPage() {
-  const { nationId: savedNationId, setNationId, parseNationId } = useNationId();
+  const { nationId: savedNationIdRaw, setNationId } = useNationId();
+  const savedNationId = normalizeNationId(savedNationIdRaw);
   const { search } = useLocation();
-  const [showResults, setShowResults] = useState(false);
-  const [buildsData, setBuildsData] = useState<BuildsResponse | null>(null);
+  const urlNationId = useMemo(() => {
+    const sp = new URLSearchParams(search);
+    return normalizeNationId(sp.get('nationId') || sp.get('nation_id'));
+  }, [search]);
+  /** The last calculation, with the settings it was computed for. */
+  const [result, setResult] = useState<{ data: BuildsResponse; config: BuildConfiguration } | null>(
+    null
+  );
   const [isLoadingNation, setIsLoadingNation] = useState(false);
   const [isCalculating, setIsCalculating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [nationError, setNationError] = useState<string | null>(null);
   const [nationSuccess, setNationSuccess] = useState<string | null>(null);
-  const [gameData, setGameData] = useState<GameDataResponse | null>(null);
-  const [autoLoadNation, setAutoLoadNation] = useState(Boolean(savedNationId));
-  const [hasManualNationInput, setHasManualNationInput] = useState(false);
-  const { data: linkedNationData } = useQuery({
-    queryKey: ['linkedNation'],
-    queryFn: async () => {
-      try {
-        return await getLinkedNation();
-      } catch {
-        return null;
-      }
-    },
-    retry: false,
-  });
-  const linkedNationId = linkedNationData?.linked ? linkedNationData.nation_id || undefined : undefined;
+  const { data: linkedNationData } = useLinkedNation();
+  const linkedNationId = linkedNationData?.linked
+    ? normalizeNationId(String(linkedNationData.nation_id ?? ''))
+    : undefined;
 
-  // Load projects and policies on mount
-  useEffect(() => {
-    const loadGameData = async () => {
-      try {
-        const data = await fetchGameData();
-        setGameData(data);
-      } catch (error) {
-        console.error('Failed to load game data:', error);
-      }
-    };
-    loadGameData();
-  }, []);
+  // Projects and policies are server constants: fetch once per session.
+  const { data: gameData, isError: gameDataFailed } = useQuery({
+    queryKey: ['builds', 'game-data'],
+    queryFn: fetchGameData,
+    staleTime: Infinity,
+    gcTime: Infinity,
+  });
+
+  const [initialDisablePopulationIncome] = useState(readDisablePopulationIncome);
 
   // Form state
   const form = useForm<BuildConfiguration>({
     initialValues: {
-      nationId: savedNationId ? parseInt(savedNationId, 10) : undefined,
+      nationId: undefined,
       infrastructure: 2000,
       land: 1500,
       continent: 'na',
@@ -106,53 +107,23 @@ export function BuildsPage() {
         drydock: 1,
       },
       projects: [],
-      policies: [],
       useLiveMarket: true,
       includeMilitaryUpkeep: false,
-      disablePopulationIncome: false,
+      disablePopulationIncome: initialDisablePopulationIncome,
       militaryUpkeepMode: 'peace',
     },
   });
 
   useEffect(() => {
-    const savedValue = window.localStorage.getItem(DISABLE_POPULATION_INCOME_STORAGE_KEY);
-    if (savedValue === null) return;
-    form.setFieldValue('disablePopulationIncome', savedValue === 'true');
-  }, []);
-
-  useEffect(() => {
-    window.localStorage.setItem(
-      DISABLE_POPULATION_INCOME_STORAGE_KEY,
-      String(form.values.disablePopulationIncome),
-    );
+    try {
+      window.localStorage.setItem(
+        DISABLE_POPULATION_INCOME_STORAGE_KEY,
+        String(form.values.disablePopulationIncome),
+      );
+    } catch (storageError) {
+      console.warn('Failed to save the population income setting', storageError);
+    }
   }, [form.values.disablePopulationIncome]);
-
-  // Auto-load nation data from URL when the query string changes.
-  useEffect(() => {
-    const sp = new URLSearchParams(search);
-    const urlNationId = sp.get('nationId') || sp.get('nation_id');
-    if (!urlNationId) return;
-    const parsed = parseNationId(urlNationId);
-    if (!parsed) return;
-    const parsedNum = Number(parsed);
-    if (!Number.isFinite(parsedNum) || parsedNum <= 0) return;
-    form.setFieldValue('nationId', parsedNum);
-    setNationId(parsed);
-    setHasManualNationInput(true);
-    setAutoLoadNation(true);
-  }, [search, parseNationId, setNationId]);
-
-  useEffect(() => {
-    if (hasManualNationInput) return;
-    if (form.values.nationId) return;
-    if (!linkedNationId) return;
-    const linkedNum = Number(linkedNationId);
-    if (!Number.isFinite(linkedNum) || linkedNum <= 0) return;
-    form.setFieldValue('nationId', linkedNum);
-    setNationId(String(linkedNum));
-    setAutoLoadNation(true);
-  }, [hasManualNationInput, form.values.nationId, linkedNationId, setNationId]);
-
 
   const projectOptions = gameData
     ? Object.entries(gameData.projects).map(([key, project]) => ({
@@ -182,23 +153,22 @@ export function BuildsPage() {
     return allowed.includes(policy) ? policy : undefined;
   };
 
-  // Nation data loading
-  const handleLoadNation = async (nationIdOverride?: number | string) => {
-    const fromOverride =
-      nationIdOverride !== undefined && nationIdOverride !== null && String(nationIdOverride).trim() !== ''
-        ? Number(String(nationIdOverride).trim())
-        : NaN;
-    const nationId =
-      Number.isFinite(fromOverride) && fromOverride > 0 ? fromOverride : form.values.nationId;
-    if (!nationId) return;
+  /** Only the newest nation request may fill the form. */
+  const nationRequestRef = useRef(0);
+  /** The user loaded a nation themselves: the saved and linked defaults no longer apply. */
+  const typedNationRef = useRef(false);
 
-    setHasManualNationInput(true);
-    form.setFieldValue('nationId', nationId);
+  // Nation data loading. The form takes the nation only once it has loaded, so a bad id never
+  // sticks to the calculation.
+  const loadNation = async (nationId: string, options: { remember?: boolean } = {}) => {
+    const request = ++nationRequestRef.current;
     setIsLoadingNation(true);
     setNationError(null);
     setNationSuccess(null);
     try {
-      const data = await fetchNationData(nationId);
+      const data = await fetchNationData(Number(nationId));
+      if (request !== nationRequestRef.current) return;
+      if (!data.cities.length) throw new Error(`Nation ${nationId} has no cities to read.`);
 
       // Calculate average infrastructure and land from cities
       const avgInfra = Math.round(
@@ -211,9 +181,10 @@ export function BuildsPage() {
       // Get military buildings from first city (or average)
       const firstCity = data.cities[0];
 
+      // A partial update merges into the current values, so settings changed during the
+      // request are kept.
       form.setValues({
-        ...form.values,
-        nationId,
+        nationId: Number(nationId),
         infrastructure: avgInfra,
         land: avgLand,
         continent: data.continent,
@@ -224,40 +195,44 @@ export function BuildsPage() {
           drydock: firstCity.drydock,
         },
         projects: data.projects,
-        policies: Object.values(data.policies ?? {}),
         domesticPolicy: sanitizeDomesticPolicy(data.policies?.dompolicy),
       });
-      setNationError(null);
       setNationSuccess('Nation data loaded successfully');
+      // Raids' rule: remember it only for users with no saved or linked nation.
+      if (options.remember && !savedNationId && !linkedNationId) setNationId(nationId);
     } catch (error) {
+      if (request !== nationRequestRef.current) return;
       console.error('Failed to load nation data:', error);
-      const errorMessage = error instanceof Error ? error.message : 'Failed to load nation data';
-      setNationError(errorMessage);
-      setNationSuccess(null);
+      setNationError(error instanceof Error ? error.message : 'Failed to load nation data');
     } finally {
-      setIsLoadingNation(false);
+      if (request === nationRequestRef.current) setIsLoadingNation(false);
     }
   };
 
+  // Load the nation from the link, else the saved one, else the linked one when it arrives.
+  // A nation the user loaded themselves stays until a new link names another.
+  const autoNationId = urlNationId ?? savedNationId ?? linkedNationId;
+  const autoLoadedRef = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!autoLoadNation) return;
-    if (!form.values.nationId || isLoadingNation) return;
-    handleLoadNation();
-    setAutoLoadNation(false);
-  }, [autoLoadNation, form.values.nationId, isLoadingNation]);
+    if (!autoNationId || autoNationId === autoLoadedRef.current) return;
+    if (typedNationRef.current && autoNationId !== urlNationId) return;
+    autoLoadedRef.current = autoNationId;
+    if (!urlNationId && !savedNationId && autoNationId === linkedNationId) {
+      setNationId(linkedNationId);
+    }
+    void loadNation(autoNationId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadNation reads the latest render
+  }, [autoNationId, urlNationId]);
 
   // Calculate builds
-  const handleCalculate = async () => {
+  const handleCalculate = async (values: BuildConfiguration) => {
     setError(null);
     setIsCalculating(true);
 
     try {
-      const response = await fetchBuilds({
-        ...form.values,
-        domesticPolicy: sanitizeDomesticPolicy(form.values.domesticPolicy),
-      });
-      setBuildsData(response);
-      setShowResults(true);
+      const config = { ...values, domesticPolicy: sanitizeDomesticPolicy(values.domesticPolicy) };
+      const response = await fetchBuilds(config);
+      setResult({ data: response, config });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'Failed to calculate builds';
       setError(errorMessage);
@@ -266,6 +241,9 @@ export function BuildsPage() {
       setIsCalculating(false);
     }
   };
+
+  const buildsData = result?.data ?? null;
+  const calculatedFor = result?.config ?? null;
 
   return (
     <Container size="xl" py="xl">
@@ -301,12 +279,18 @@ export function BuildsPage() {
                   value={form.values.nationId?.toString() ?? ''}
                   disableWhenUnchanged
                   onSubmit={(raw) => {
-                    void handleLoadNation(raw);
+                    const nationId = normalizeNationId(raw);
+                    if (!nationId) {
+                      setNationSuccess(null);
+                      setNationError('Enter a nation ID or a link to a nation.');
+                      return;
+                    }
+                    typedNationRef.current = true;
+                    void loadNation(nationId, { remember: true });
                   }}
                   buttonLabel="Load Nation"
                   buttonIcon={<IconDownload size={16} />}
                   loading={isLoadingNation}
-                  inputProps={{ type: 'number', min: 1 }}
                   errorMessage={nationError}
                   successMessage={nationSuccess}
                 />
@@ -326,8 +310,8 @@ export function BuildsPage() {
                         label="Infrastructure"
                         placeholder="2000"
                         {...form.getInputProps('infrastructure')}
-                        min={0}
-                        max={5000}
+                        min={50}
+                        max={6500}
                         style={{ flex: 1 }}
                         required
                       />
@@ -345,7 +329,7 @@ export function BuildsPage() {
                         label="Land"
                         placeholder="1500"
                         {...form.getInputProps('land')}
-                        min={0}
+                        min={1}
                         max={15000}
                         style={{ flex: 1 }}
                         required
@@ -554,6 +538,11 @@ export function BuildsPage() {
                         {...form.getInputProps('disablePopulationIncome', { type: 'checkbox' })}
                       />
 
+                      {gameDataFailed && !gameData && (
+                        <Text size="sm" c="red">
+                          Couldn't load the project and policy lists. Reload the page to try again.
+                        </Text>
+                      )}
                       {gameData && (
                         <SimpleGrid cols={{ base: 1, md: 2 }} spacing="lg">
                           <div>
@@ -667,14 +656,13 @@ export function BuildsPage() {
         </Paper>
 
         {/* Results */}
-        {showResults && buildsData && (
+        {buildsData && calculatedFor && (
           <Stack gap="lg">
             <Grid gutter="lg" align="stretch">
               <Grid.Col span={{ base: 12, lg: 7, xl: 6 }}>
                 <BuildsGrid
                   builds={buildsData.builds}
-                  resources={buildsData.resources}
-                  showDualIncome={form.values.disablePopulationIncome}
+                  showDualIncome={calculatedFor.disablePopulationIncome}
                 />
               </Grid.Col>
               <Grid.Col span={{ base: 12, lg: 5, xl: 6 }}>
@@ -746,11 +734,13 @@ export function BuildsPage() {
                       <Group justify="space-between" mb="xs">
                         <Title order={4}>Unit Upkeep</Title>
                         <Badge color={sampleBuild.unitUpkeep.included ? 'green' : 'gray'}>
-                          {sampleBuild.unitUpkeep.included ? 'Included in totals' : 'Not included'}
+                          {sampleBuild.unitUpkeep.included
+                            ? 'Money upkeep in net income'
+                            : 'Not included'}
                         </Badge>
                       </Group>
                       <Text size="sm" c="dimmed" mb="sm">
-                        Per-city upkeep for the max units allowed by the exact {form.values.military.barracks}/{form.values.military.factory}/{form.values.military.airforcebase}/{form.values.military.drydock} MMR used in the recommendation.
+                        Per-city daily upkeep for the max units allowed by the exact {sampleBuild.mmr ?? `${calculatedFor.military.barracks}/${calculatedFor.military.factory}/${calculatedFor.military.airforcebase}/${calculatedFor.military.drydock}`} MMR used in the recommendation. Soldiers' food is not deducted from net income.
                       </Text>
                       <Grid gutter="sm" mb="sm">
                         {(['peace', 'war'] as const).map((mode) => {
@@ -787,7 +777,7 @@ export function BuildsPage() {
                                   Money: ${formatNumber(modeData.total ?? 0)}
                                 </Text>
                                 <Text size="sm" c={isActive ? undefined : 'dimmed'}>
-                                  Food: {formatNumber(modeData.food ?? 0, 2)} /turn (${formatNumber((modeData.food ?? 0) * foodPrice)})
+                                  Food: {formatNumber(modeData.food ?? 0, 2)} /day (${formatNumber((modeData.food ?? 0) * foodPrice)})
                                 </Text>
                                 <Text size="sm" c="dimmed">
                                   Money + food: ${formatNumber(totalWithFood, 2)}
@@ -827,7 +817,7 @@ export function BuildsPage() {
                                   {unit === 'soldiers' && (
                                     <>
                                       <Text size="sm" c="dimmed">
-                                        Food: {formatNumber(foodUpkeep, 2)} /turn (${formatNumber(foodValue)})
+                                        Food: {formatNumber(foodUpkeep, 2)} /day (${formatNumber(foodValue)})
                                       </Text>
                                     </>
                                   )}
@@ -842,7 +832,7 @@ export function BuildsPage() {
                     <Grid.Col span={{ base: 12, md: 4 }}>
                       <ContinentRestrictionsPanel
                         resources={buildsData.resources}
-                        continent={form.values.continent}
+                        continent={calculatedFor.continent}
                         foodModifiers={buildsData.foodModifiers}
                       />
                     </Grid.Col>

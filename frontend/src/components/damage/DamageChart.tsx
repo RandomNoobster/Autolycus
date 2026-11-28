@@ -6,16 +6,18 @@
 
 import { Paper, Text, Title } from '@mantine/core';
 import { BarChart } from '@mantine/charts';
-import { useMediaQuery } from '@mantine/hooks';
 
 import type { ChartConfig } from '@/types';
+import { useIsMobile } from '@/hooks/useIsMobile';
+import { formatCurrency } from '@/utils/format';
 
+// One decimal, so ticks like 1.5M and 2.5M don't round to $2M and $3M.
 const usdAxisTicks = new Intl.NumberFormat('en-US', {
   style: 'currency',
   currency: 'USD',
   notation: 'compact',
   compactDisplay: 'short',
-  maximumFractionDigits: 0,
+  maximumFractionDigits: 1,
 });
 
 const MOBILE_CHART_AXIS_HINT =
@@ -31,9 +33,7 @@ const MOBILE_LEGEND_BASE = 44;
 const MOBILE_LEGEND_PER_ROW = 30;
 
 export function DamageChart({ data, title = 'Net Damage Comparison' }: DamageChartProps) {
-  const isMobile = useMediaQuery('(max-width: 48em)', false, {
-    getInitialValueInEffect: false,
-  });
+  const isMobile = useIsMobile();
 
   const seriesCount = data.series.length;
   const mobileLegendHeight = isMobile
@@ -68,7 +68,7 @@ export function DamageChart({ data, title = 'Net Damage Comparison' }: DamageCha
             ? { top: 2, right: 2, left: 2, bottom: 0 }
             : { top: 8, right: 12, left: 8, bottom: 8 },
         }}
-        valueFormatter={(value) => `$${value.toLocaleString()}`}
+        valueFormatter={(value) => formatCurrency(value, false, 0)}
         yAxisProps={{
           tickFormatter: (value) => usdAxisTicks.format(Number(value)),
           width: isMobile ? 44 : 52,

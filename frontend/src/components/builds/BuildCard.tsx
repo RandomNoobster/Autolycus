@@ -1,14 +1,13 @@
 /**
  * Build Card Component
  *
- * Displays a single city build template with:
+ * Displays the best net-income city build template with:
  * - Resource production icons
  * - Stats (disease, pollution, crime, commerce)
  * - Copy build functionality
  * - Links to P&W pages
  */
 
-import { useCallback, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   Card,
@@ -21,7 +20,6 @@ import {
   Badge,
   Grid,
   Tooltip,
-  ActionIcon,
   CopyButton,
   Paper,
 } from '@mantine/core';
@@ -29,9 +27,6 @@ import {
   IconCopy,
   IconCheck,
   IconExternalLink,
-  IconChevronLeft,
-  IconChevronRight,
-  IconInfoCircle,
   IconBiohazard,
   IconBuildingFactory,
   IconShieldLock,
@@ -44,54 +39,21 @@ import { ResourceIcon } from '@/components/common';
 import { formatCurrency, formatNumber, formatPercentage, getProfitColor } from '@/utils';
 
 interface BuildCardProps {
-  resourceType: string;
   build: BuildData;
-  allBuilds?: BuildData[];
-  isValid?: boolean;
+  /** The build was ranked with population income removed: show both incomes. */
   showDualIncome?: boolean;
 }
 
-export function BuildCard({
-  resourceType,
-  build,
-  allBuilds = [],
-  isValid = true,
-  showDualIncome = false,
-}: BuildCardProps) {
-  const [currentIndex, setCurrentIndex] = useState(0);
-
-  // Sort builds by the current resource type
-  const sortedBuilds = [...allBuilds].sort((a, b) => {
-    const aValue = (a as unknown as Record<string, number>)[resourceType] ?? a.netIncome;
-    const bValue = (b as unknown as Record<string, number>)[resourceType] ?? b.netIncome;
-    return bValue - aValue;
-  });
-
-  const currentBuild = sortedBuilds[currentIndex] || build;
-  const hasMultiple = sortedBuilds.length > 1;
-  const upkeep = currentBuild.unitUpkeep;
-  const adjustedNetIncome = Number(currentBuild?.netIncome ?? currentBuild?.netCash ?? 0);
-  const realNetIncome = Number(currentBuild?.netIncomeReal ?? adjustedNetIncome);
+export function BuildCard({ build, showDualIncome = false }: BuildCardProps) {
+  const upkeep = build.unitUpkeep;
+  const adjustedNetIncome = Number(build.netIncome ?? build.netCash ?? 0);
+  const realNetIncome = Number(build.netIncomeReal ?? adjustedNetIncome);
   const upkeepModeLabel = upkeep?.mode === 'war' ? 'wartime' : 'peacetime';
   const upkeepLine = upkeep
     ? upkeep.included
       ? `Using ${upkeepModeLabel} unit upkeep of ${formatCurrency(upkeep.total ?? 0)} in the net income calculated below.`
       : 'Not including military upkeep in the net income calculated below.'
     : 'Upkeep data unavailable for this build.';
-
-  const handlePrev = useCallback(() => {
-    setCurrentIndex((prev) => Math.max(0, prev - 1));
-  }, []);
-
-  const handleNext = useCallback(() => {
-    setCurrentIndex((prev) => Math.min(sortedBuilds.length - 1, prev + 1));
-  }, [sortedBuilds.length]);
-
-  const formatResourceLabel = (rs: string) => {
-    return rs
-      .replace('net income', 'Net Income')
-      .replace(/^\w/, (c) => c.toUpperCase());
-  };
 
   return (
     <Card
@@ -100,40 +62,15 @@ export function BuildCard({
       radius="md"
       withBorder
       style={{
-        opacity: isValid ? 1 : 0.6,
-        filter: isValid ? 'none' : 'grayscale(50%)',
         height: '100%',
         display: 'flex',
         flexDirection: 'column',
       }}
     >
       <Stack gap="md" style={{ flex: 1 }}>
-        {/* Header */}
-        <Group justify="space-between" align="flex-start">
-          <Group gap="xs" style={{ flex: 1, minWidth: 0 }}>
-            <Title order={4} style={{ wordBreak: 'break-word', overflowWrap: 'break-word' }}>
-              Best Build for {formatResourceLabel(resourceType)}
-            </Title>
-            {!isValid && (
-              <Tooltip label="This resource cannot be produced on your selected continent">
-                <ActionIcon variant="subtle" size="sm" color="orange" style={{ cursor: 'help' }}>
-                  <IconInfoCircle size={16} />
-                </ActionIcon>
-              </Tooltip>
-            )}
-          </Group>
-          {hasMultiple && (
-            <Badge variant="light" color="gray">
-              #{currentIndex + 1}
-            </Badge>
-          )}
-        </Group>
-
-        {!isValid && (
-          <Badge color="orange" variant="light" fullWidth>
-            Invalid for selected continent
-          </Badge>
-        )}
+        <Title order={4} style={{ wordBreak: 'break-word', overflowWrap: 'break-word' }}>
+          Best Build for Net Income
+        </Title>
 
         {/* Template Code */}
         <Paper bg="dark.8" p="xs" radius="sm">
@@ -146,13 +83,13 @@ export function BuildCard({
               fontFamily: 'JetBrains Mono, Consolas, Monaco, monospace',
             }}
           >
-            {currentBuild.template}
+            {build.template}
           </Code>
         </Paper>
 
         {/* Actions */}
         <Group gap="xs">
-          <CopyButton value={currentBuild.template} timeout={2000}>
+          <CopyButton value={build.template} timeout={2000}>
             {({ copied, copy }) => (
               <Button
                 size="xs"
@@ -183,8 +120,8 @@ export function BuildCard({
             <StatItem
               icon={<IconBiohazard size={18} />}
               label="Disease"
-              value={currentBuild.diseaseRate ?? 0}
-              realValue={currentBuild.realDiseaseRate}
+              value={build.diseaseRate ?? 0}
+              realValue={build.realDiseaseRate}
               formatter={(val) => formatPercentage(val as number, 1)}
               tooltip="Disease rate affects population growth. Lower is better."
               capType="floor"
@@ -194,8 +131,8 @@ export function BuildCard({
             <StatItem
               icon={<IconBuildingFactory size={18} />}
               label="Pollution"
-              value={currentBuild.pollution ?? 0}
-              realValue={currentBuild.realPollution}
+              value={build.pollution ?? 0}
+              realValue={build.realPollution}
               formatter={(val) => `${formatNumber(val as number)} pts`}
               tooltip="Pollution feeds into disease. Lower is better."
               capType="floor"
@@ -205,8 +142,8 @@ export function BuildCard({
             <StatItem
               icon={<IconShieldLock size={18} />}
               label="Crime"
-              value={currentBuild.crimeRate ?? 0}
-              realValue={currentBuild.realCrimeRate}
+              value={build.crimeRate ?? 0}
+              realValue={build.realCrimeRate}
               formatter={(val) => formatPercentage(val as number, 1)}
               tooltip="Crime reduces commerce. Lower is better."
               capType="floor"
@@ -216,8 +153,8 @@ export function BuildCard({
             <StatItem
               icon={<IconShoppingCart size={18} />}
               label="Commerce"
-              value={currentBuild.commerce ?? 0}
-              realValue={currentBuild.realCommerce}
+              value={build.commerce ?? 0}
+              realValue={build.realCommerce}
               formatter={(val) => formatPercentage(val as number, 1)}
               tooltip="Commerce boosts revenue. Higher is better."
               capType="ceiling"
@@ -232,7 +169,7 @@ export function BuildCard({
                     MMR
                   </Text>
                   <Badge variant="light" color="gray">
-                    {currentBuild.mmr ?? '0/0/0/0'}
+                    {build.mmr ?? '0/0/0/0'}
                   </Badge>
                 </Group>
                 <Text size="sm" c="dimmed" style={{ lineHeight: 1.3 }}>
@@ -273,7 +210,7 @@ export function BuildCard({
                 fontFamily: 'JetBrains Mono, Consolas, Monaco, monospace',
               }}
             >
-              ${formatNumber(adjustedNetIncome, 2)}
+              {formatCurrency(adjustedNetIncome, false, 2)}
             </Text>
             {showDualIncome && (
               <Text
@@ -284,7 +221,7 @@ export function BuildCard({
                   fontFamily: 'JetBrains Mono, Consolas, Monaco, monospace',
                 }}
               >
-                Real Net Income: ${formatNumber(realNetIncome, 2)}
+                Real Net Income: {formatCurrency(realNetIncome, false, 2)}
               </Text>
             )}
           </Stack>
@@ -294,70 +231,48 @@ export function BuildCard({
         <Paper p="sm" radius="sm" withBorder>
           <Grid gutter="xs">
             <Grid.Col span={4}>
-              <ResourceIcon resource="aluminum" value={currentBuild.aluminum ?? 0} size={18} />
+              <ResourceIcon resource="aluminum" value={build.aluminum ?? 0} size={18} />
             </Grid.Col>
             <Grid.Col span={4}>
-              <ResourceIcon resource="bauxite" value={currentBuild.bauxite ?? 0} size={18} />
+              <ResourceIcon resource="bauxite" value={build.bauxite ?? 0} size={18} />
             </Grid.Col>
             <Grid.Col span={4}>
-              <ResourceIcon resource="coal" value={currentBuild.coal ?? 0} size={18} />
+              <ResourceIcon resource="coal" value={build.coal ?? 0} size={18} />
             </Grid.Col>
             <Grid.Col span={4}>
-              <ResourceIcon resource="gasoline" value={currentBuild.gasoline ?? 0} size={18} />
+              <ResourceIcon resource="gasoline" value={build.gasoline ?? 0} size={18} />
             </Grid.Col>
             <Grid.Col span={4}>
-              <ResourceIcon resource="iron" value={currentBuild.iron ?? 0} size={18} />
+              <ResourceIcon resource="iron" value={build.iron ?? 0} size={18} />
             </Grid.Col>
             <Grid.Col span={4}>
-              <ResourceIcon resource="lead" value={currentBuild.lead ?? 0} size={18} />
+              <ResourceIcon resource="lead" value={build.lead ?? 0} size={18} />
             </Grid.Col>
             <Grid.Col span={4}>
               <ResourceIcon
                 resource="money"
-                value={Number(currentBuild?.netCash ?? currentBuild?.netIncome ?? 0)}
+                value={Number(build.netCash ?? build.netIncome ?? 0)}
                 size={18}
               />
             </Grid.Col>
             <Grid.Col span={4}>
-              <ResourceIcon resource="munitions" value={currentBuild.munitions ?? 0} size={18} />
+              <ResourceIcon resource="munitions" value={build.munitions ?? 0} size={18} />
             </Grid.Col>
             <Grid.Col span={4}>
-              <ResourceIcon resource="oil" value={currentBuild.oil ?? 0} size={18} />
+              <ResourceIcon resource="oil" value={build.oil ?? 0} size={18} />
             </Grid.Col>
             <Grid.Col span={4}>
-              <ResourceIcon resource="food" value={currentBuild.food ?? 0} size={18} />
+              <ResourceIcon resource="food" value={build.food ?? 0} size={18} />
             </Grid.Col>
             <Grid.Col span={4}>
-              <ResourceIcon resource="steel" value={currentBuild.steel ?? 0} size={18} />
+              <ResourceIcon resource="steel" value={build.steel ?? 0} size={18} />
             </Grid.Col>
             <Grid.Col span={4}>
-              <ResourceIcon resource="uranium" value={currentBuild.uranium ?? 0} size={18} />
+              <ResourceIcon resource="uranium" value={build.uranium ?? 0} size={18} />
             </Grid.Col>
           </Grid>
         </Paper>
 
-        {/* Navigation */}
-        {hasMultiple && (
-          <Group justify="space-between">
-            <ActionIcon
-              variant="light"
-              onClick={handlePrev}
-              disabled={currentIndex === 0}
-            >
-              <IconChevronLeft size={16} />
-            </ActionIcon>
-            <Text size="sm" c="dimmed">
-              #{currentIndex + 1} of {sortedBuilds.length}
-            </Text>
-            <ActionIcon
-              variant="light"
-              onClick={handleNext}
-              disabled={currentIndex >= sortedBuilds.length - 1}
-            >
-              <IconChevronRight size={16} />
-            </ActionIcon>
-          </Group>
-        )}
       </Stack>
     </Card>
   );

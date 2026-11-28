@@ -86,17 +86,16 @@ self.addEventListener('notificationclick', (event) => {
     (async () => {
       const target = new URL(url);
       if (target.origin === self.location.origin) {
+        // Reuse a tab that already shows this page; never navigate another Autolycus tab away
+        // from what the user has open there.
         const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-        const existing = windows.find((client) => client.url === url) || windows[0];
+        const existing = windows.find((client) => client.url === url);
         if (existing) {
           try {
-            const focused = await existing.focus();
-            if (focused && focused.url !== url && 'navigate' in focused) {
-              await focused.navigate(url);
-            }
+            await existing.focus();
             return;
           } catch (err) {
-            // The window can't be focused or navigated (e.g. not controlled yet): open a new one.
+            // The window can't be focused: open a new one.
           }
         }
       }
@@ -104,5 +103,70 @@ self.addEventListener('notificationclick', (event) => {
         await self.clients.openWindow(url);
       }
     })()
+  );
+});
+
+/** Device id used by the API: the first 32 hex characters of SHA-256(endpoint) (same as lib/push.ts). */
+async function endpointId(endpoint) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0'))
+    .join('')
+    .slice(0, 32);
+}
+
+/*
+ * The browser replaced or dropped this browser's subscription (Firefox does this when it rotates
+ * one). Register the replacement under the same device label and remove the old record, so
+ * reminders keep reaching this browser. Best-effort: if it fails, the server drops the old
+ * endpoint once its push service reports it gone, and the Reminders page offers Enable again.
+ */
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    (async () => {
+      const oldSubscription = event.oldSubscription || null;
+      let newSubscription = event.newSubscription || null;
+      if (!newSubscription && oldSubscription && oldSubscription.options) {
+        newSubscription = await self.registration.pushManager.subscribe(oldSubscription.options);
+      }
+      if (!newSubscription) return;
+
+      const oldId = oldSubscription ? await endpointId(oldSubscription.endpoint) : null;
+      const newId = await endpointId(newSubscription.endpoint);
+      let label;
+      let keyId;
+      try {
+        const res = await fetch('/api/push/subscriptions', { credentials: 'same-origin' });
+        if (res.ok) {
+          const body = await res.json();
+          keyId = typeof body.keyId === 'string' ? body.keyId : undefined;
+          const known = Array.isArray(body.devices) ? body.devices : [];
+          const old = oldId ? known.find((device) => device && device.id === oldId) : null;
+          // Not signed in, or this browser wasn't registered for this account: leave it alone.
+          if (oldId && !old) return;
+          label = old && typeof old.label === 'string' ? old.label : undefined;
+        } else {
+          return;
+        }
+      } catch (err) {
+        return;
+      }
+
+      const keys = newSubscription.toJSON().keys || {};
+      const registered = await fetch('/api/push/subscriptions', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: newSubscription.endpoint,
+          keys: { p256dh: keys.p256dh, auth: keys.auth },
+          ...(keyId ? { keyId } : {}),
+          ...(label ? { label } : {}),
+          enableChannel: false,
+        }),
+      });
+      if (registered.ok && oldId && oldId !== newId) {
+        await fetch(`/api/push/subscriptions/${oldId}`, { method: 'DELETE', credentials: 'same-origin' });
+      }
+    })().catch(() => undefined)
   );
 });

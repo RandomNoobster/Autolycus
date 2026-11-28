@@ -15,8 +15,14 @@ export const REMINDERS_QUERY_KEY = ['reminders'] as const;
 export const REMINDER_DELIVERY_QUERY_KEY = ['reminders', 'delivery'] as const;
 export const PUSH_DEVICES_QUERY_KEY = ['push', 'subscriptions'] as const;
 export const PUSH_VAPID_KEY_QUERY_KEY = ['push', 'vapid-key'] as const;
+/** While a channel change is saving, list refreshes don't overwrite its optimistic delivery status. */
+export const REMINDER_CHANNELS_MUTATION_KEY = ['reminders', 'channels'] as const;
 
 const TEST_DM_ACTIVE_POLL_MS = 2_500;
+/** Only the bot sends test DMs: one still waiting after this long means the bot is probably offline. */
+const TEST_DM_STALLED_AFTER_MS = 2 * 60_000;
+const TEST_DM_STALLED_POLL_MS = 30_000;
+const TEST_DM_STALLED_POLL_WINDOW_MS = 15 * 60_000;
 const TEST_DM_SENT_POLL_MS = 10_000;
 const TEST_DM_SENT_POLL_WINDOW_MS = 10 * 60_000;
 
@@ -26,9 +32,23 @@ function toMs(iso: string | null | undefined): number | null {
   return Number.isNaN(ms) ? null : ms;
 }
 
+function activeTestDmAge(delivery: ReminderDelivery | undefined, now: number): number | null | undefined {
+  const test = delivery?.latestTestDm;
+  if (!test || (test.state !== 'queued' && test.state !== 'sending')) return undefined;
+  const requestedAt = toMs(test.requestedAt);
+  return requestedAt === null ? null : now - requestedAt;
+}
+
+/** The newest test DM was confirmed, or the user clicked Got it (on any test DM) after it was requested. */
+export function isTestDmConfirmed(delivery: ReminderDelivery | undefined): boolean {
+  const test = delivery?.latestTestDm;
+  if (!test || !delivery) return false;
+  return test.state === 'confirmed' || Boolean(test.confirmedAt) || isLater(delivery.dm.confirmedAt, test.requestedAt);
+}
+
 /**
- * Polling for the delivery query: quick while a test DM is being sent, slower while we wait for
- * "Got it" on a recent one, otherwise off.
+ * Polling for the delivery query: quick while a test DM is being sent, slower once it has waited
+ * long enough that the bot is probably offline, and while we wait for "Got it" on a recent one.
  */
 export function deliveryPollInterval(
   delivery: ReminderDelivery | undefined,
@@ -36,27 +56,56 @@ export function deliveryPollInterval(
 ): number | false {
   const test = delivery?.latestTestDm;
   if (!test) return false;
-  if (test.state === 'queued' || test.state === 'sending') return TEST_DM_ACTIVE_POLL_MS;
-  if (test.state === 'sent') {
+  const activeAge = activeTestDmAge(delivery, now);
+  if (activeAge !== undefined) {
+    if (activeAge === null || activeAge < TEST_DM_STALLED_AFTER_MS) return TEST_DM_ACTIVE_POLL_MS;
+    return activeAge < TEST_DM_STALLED_POLL_WINDOW_MS ? TEST_DM_STALLED_POLL_MS : false;
+  }
+  if (test.state === 'sent' && !isTestDmConfirmed(delivery)) {
     const requestedAt = toMs(test.requestedAt);
     if (requestedAt !== null && now - requestedAt < TEST_DM_SENT_POLL_WINDOW_MS) return TEST_DM_SENT_POLL_MS;
   }
   return false;
 }
 
-export function isTestDmInFlight(delivery: ReminderDelivery | undefined): boolean {
-  const state = delivery?.latestTestDm?.state;
-  return state === 'queued' || state === 'sending' || delivery?.dm.state === 'pending';
+/** A test DM is on its way right now. */
+export function isTestDmInFlight(delivery: ReminderDelivery | undefined, now: number = Date.now()): boolean {
+  const age = activeTestDmAge(delivery, now);
+  return age !== undefined && (age === null || age < TEST_DM_STALLED_AFTER_MS);
+}
+
+/** A test DM has waited too long to be sent (the bot is probably offline); it goes out when the bot is back. */
+export function isTestDmStalled(delivery: ReminderDelivery | undefined, now: number = Date.now()): boolean {
+  const age = activeTestDmAge(delivery, now);
+  return typeof age === 'number' && age >= TEST_DM_STALLED_AFTER_MS;
+}
+
+/** The newest test DM couldn't be sent, and no DM has got through since it was requested. */
+export function isTestDmFailed(delivery: ReminderDelivery | undefined): boolean {
+  const test = delivery?.latestTestDm;
+  if (!test || !delivery || test.state !== 'failed') return false;
+  return (
+    !isLater(delivery.dm.lastSuccessAt, test.requestedAt) && !isLater(delivery.dm.confirmedAt, test.requestedAt)
+  );
 }
 
 const relativeTimeFormatter = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
 const dateTimeFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 const dateFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
 
-/** e.g. "5 minutes ago", "in 2 hours", "now". Empty string for a missing or invalid time. */
-export function formatRelativeTime(iso: string | null | undefined, now: number = Date.now()): string {
-  const ms = toMs(iso);
-  if (ms === null) return '';
+/**
+ * e.g. "5 minutes ago", "in 2 hours", "now". Empty string for a missing or invalid time.
+ * `past` is for events that already happened: `now` may lag the server's clock by a few seconds
+ * (it ticks every 30 s), so a just-happened event is clamped to "now" instead of reading as future.
+ */
+export function formatRelativeTime(
+  iso: string | null | undefined,
+  now: number = Date.now(),
+  options: { past?: boolean } = {}
+): string {
+  const parsed = toMs(iso);
+  if (parsed === null) return '';
+  const ms = options.past ? Math.min(parsed, now) : parsed;
   const seconds = Math.round((ms - now) / 1000);
   const abs = Math.abs(seconds);
   if (abs < 10) return relativeTimeFormatter.format(0, 'second');

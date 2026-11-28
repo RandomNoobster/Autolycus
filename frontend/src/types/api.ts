@@ -12,14 +12,10 @@ export interface ApiError {
   error: string;
   message: string;
   code: string;
+  /** HTTP status of the failed response; 0 when none arrived. Absent on errors built in the browser. */
+  status?: number;
   /** Seconds from the `Retry-After` header, when the server sent one (e.g. 429 RATE_LIMITED). */
   retryAfterSeconds?: number;
-}
-
-export interface ApiResponse<T> {
-  data: T | null;
-  error: ApiError | null;
-  isLoading: boolean;
 }
 
 // ============================================================================
@@ -44,17 +40,19 @@ export interface RaidTarget {
   taxable: boolean;
   treasures: number;
   defSlots: number;
-  timeSinceWar: string;
+  /** Days since the last war, or "14+" when there was none in the cached 14-day window. */
+  timeSinceWar: number | '14+';
   soldiers: number;
   tanks: number;
   aircraft: number;
   ships: number;
   missiles: number;
   nukes: number;
-  groundWin: number;
-  airWin: number;
-  navalWin: number;
-  totalWin: number;
+  /** Win chances (0-100) against the loaded nation; null when no nation is loaded. */
+  groundWin: number | null;
+  airWin: number | null;
+  navalWin: number | null;
+  totalWin: number | null;
   hasReminderActive: boolean;
   updatedAt?: number | null;
 }
@@ -125,12 +123,8 @@ export interface NukeTargetsAttackerInfo extends AttackerInfo {
   warpolicy?: string;
   /** Nation's actual Guiding Satellite project from cache. */
   guidingSatellite?: boolean;
-  /** War policy used for damage math after overrides. */
-  effectiveWarPolicy?: string;
   /** Guiding Satellite flag used for damage math after overrides. */
   effectiveGuidingSatellite?: boolean;
-  /** Whether Attrition is applied in damage math. */
-  attrition?: boolean;
 }
 
 export interface NukeTargetsAssumptions {
@@ -138,7 +132,6 @@ export interface NukeTargetsAssumptions {
   warRole: string;
   resistanceModel: string;
   dollarDamage: string;
-  attackerAttrition?: boolean | null;
   attackerGuidingSatellite?: boolean | null;
 }
 
@@ -174,9 +167,15 @@ export interface ReminderNation {
   leaderName: string;
   beigeTurns: number;
   vacationModeTurns: number;
-  /** Expected beige/vacation mode exit (ISO 8601 UTC); null until the scheduler has planned it. */
+  /**
+   * Expected beige/vacation mode exit (ISO 8601 UTC). Null until the scheduler has planned it, and
+   * when the nation isn't protected (or the exit has just passed).
+   */
   exitAt: string | null;
-  /** Next planned reminder (ISO 8601 UTC); null until the scheduler has planned it. */
+  /**
+   * Next reminder still to be sent (ISO 8601 UTC). Null before planning, and also when nothing is
+   * left to send for the exit (every lead time already passed or sent): then exitAt is set.
+   */
   nextReminderAt: string | null;
 }
 
@@ -463,10 +462,12 @@ export interface BuildData {
 }
 
 export interface BuildsResponse {
+  /** The best build for each resource; 'net income' is the best overall. */
   builds: Record<string, BuildData>;
   resources: string[];
   land: number;
-  uniqueBuilds: BuildData[];
+  /** How many builds matched the criteria. */
+  totalUniqueBuilds?: number;
   radiation?: {
     continent: Continent;
     raw: number;
@@ -527,7 +528,6 @@ export interface BuildConfiguration {
   continent: Continent;
   military: MilitaryBuildings;
   projects: string[];
-  policies: string[];
   useLiveMarket: boolean;
   includeMilitaryUpkeep: boolean;
   disablePopulationIncome: boolean;
@@ -538,7 +538,6 @@ export interface BuildConfiguration {
 export interface ContinentResources {
   continent: Continent;
   resources: string[];
-  invalid: string[];
 }
 
 // ============================================================================
@@ -572,6 +571,11 @@ export interface AttackStats {
   foodConsumed: number;
   moneyUsed: number;
   infraDestroyed: number;
+  /**
+   * Set by the frontend on per-resistance rows for attacks that can't lower resistance
+   * (the API fills those rows with zeros).
+   */
+  unavailable?: boolean;
 }
 
 export interface AttackStatsSet {
@@ -591,13 +595,17 @@ export interface DamageScenario {
 }
 
 export interface ChartDataSeries {
+  /** Data key of the series in each point. */
   name: string;
+  /** Legend and tooltip text (defaults to the name). */
+  label?: string;
   color: string;
 }
 
 export interface ChartDataPoint {
   attackType: string;
-  [key: string]: string | number;
+  /** null leaves the bar out. */
+  [key: string]: string | number | null;
 }
 
 export interface ChartConfig {
@@ -668,9 +676,6 @@ export interface DamageLinkedWarPreset {
   enemy_resistance?: number;
   /** Your Military Action Points remaining (max 12). */
   your_maps?: number;
-  /** Older API responses used these names (same semantics as enemy_resistance / your_maps). */
-  linked_resistance?: number;
-  linked_maps?: number;
   war: DamageWarInput;
 }
 
@@ -733,18 +738,3 @@ export type ResourceType =
   | 'uranium'
   | 'credits';
 
-export const RESOURCE_ICONS: Record<ResourceType, string> = {
-  aluminum: '/assets/resources/aluminum.png',
-  bauxite: '/assets/resources/bauxite.png',
-  coal: '/assets/resources/coal.png',
-  food: '/assets/resources/food.png',
-  gasoline: '/assets/resources/gasoline.png',
-  iron: '/assets/resources/iron.png',
-  lead: '/assets/resources/lead.png',
-  money: '/assets/resources/money.png',
-  munitions: '/assets/resources/munitions.png',
-  oil: '/assets/resources/oil.png',
-  steel: '/assets/resources/steel.png',
-  uranium: '/assets/resources/uranium.png',
-  credits: '/assets/resources/credits.png',
-};

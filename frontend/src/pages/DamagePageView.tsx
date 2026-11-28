@@ -6,6 +6,7 @@
 
 import {
   Alert,
+  Anchor,
   Badge,
   Box,
   Card,
@@ -39,12 +40,14 @@ import { useQuery } from "@tanstack/react-query";
 import {
   IconBrandDiscord,
   IconCalculator,
+  IconLink,
   IconSearch,
   IconSword,
   IconTarget,
 } from "@tabler/icons-react";
-import { useDebouncedValue, useMediaQuery } from "@mantine/hooks";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useDebouncedValue } from "@mantine/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent, ReactNode } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 
 import {
@@ -53,20 +56,23 @@ import {
   fetchLinkedActiveWars,
   searchNations,
 } from "@/api";
-import { getDiscordLoginUrl, getLinkedNation } from "@/api/auth";
-import { toApiError } from "@/api/errors";
+import { getDiscordLoginUrl } from "@/api/auth";
+import { isTransientApiError, toApiError } from "@/api/errors";
 import { DamageDashboard, DamagePageSkeleton } from "@/components/damage";
-import { ErrorState } from "@/components/common";
+import { ErrorState, VerifyNationModal } from "@/components/common";
+import { normalizeNationId, parseNationId } from "@/utils/nationId";
 import type {
-  ApiError,
   DamageCalculationInput,
   DamageLinkedActiveWarsResponse,
   DamageLinkedWarPreset,
   DamageResponse,
   DamageWarType,
 } from "@/types";
+import { useIsMobile } from "@/hooks/useIsMobile";
+import { useLinkedNation } from "@/hooks/useLinkedNation";
 
-// Per PWPedia "War-Policy" article.
+// Per PWPedia "War-Policy" article. "Loot stolen" is loot this nation takes when it wins;
+// "loot lost" is loot taken from it.
 const WAR_POLICY_OPTIONS = [
   {
     value: "Attrition",
@@ -81,7 +87,7 @@ const WAR_POLICY_OPTIONS = [
   {
     value: "Moneybags",
     label: "Moneybags",
-    description: "Loot stolen -40%; infra damage taken +5%.",
+    description: "Loot lost -40%; infra damage taken +5%.",
   },
   {
     value: "Pirate",
@@ -97,7 +103,7 @@ const WAR_POLICY_OPTIONS = [
   {
     value: "Guardian",
     label: "Guardian",
-    description: "Improvement loss chance halved; loot stolen +20%.",
+    description: "Improvement loss chance halved; loot lost +20%.",
   },
   {
     value: "Covert",
@@ -113,7 +119,7 @@ const WAR_POLICY_OPTIONS = [
     value: "Blitzkrieg",
     label: "Blitzkrieg",
     description:
-      "First 12 turns: infra damage dealt +10% and casualties dealt +10%; if declared on, attacker +1 MAP.",
+      "First 12 turns: infra damage dealt +10% and casualties dealt +10%; if declared on, attacker +1 MAP. The calculator doesn't apply these bonuses (it has no war turn).",
   },
   {
     value: "Fortress",
@@ -132,7 +138,7 @@ const WAR_TYPE_OPTIONS: {
     value: "RAID",
     label: "Raid",
     description:
-      "War attacker: 25% infra dealt , 100% loot stolen. War defender: 50% infra dealt, 100% loot stolen.",
+      "War attacker: 25% infra dealt, 100% loot stolen. War defender: 50% infra dealt, 100% loot stolen.",
   },
   {
     value: "ORDINARY",
@@ -148,6 +154,8 @@ const WAR_TYPE_OPTIONS: {
 ];
 
 type UnitKey = "soldiers" | "tanks" | "aircraft" | "ships";
+
+const UNIT_KEYS: readonly UnitKey[] = ["soldiers", "tanks", "aircraft", "ships"];
 
 interface UnitConfig {
   label: string;
@@ -212,39 +220,45 @@ const normalizeNumberInput = (value: string | number | null): number => {
 const clampNumber = (value: number, min: number, max: number) =>
   Math.min(Math.max(value, min), max);
 
+const validateCityInfrastructure = (value: unknown) =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? null
+    : "Enter the city's infrastructure (0 or more).";
+
+interface ResetLinkProps {
+  isDirty: boolean;
+  onClick: () => void;
+}
+
+/** A real button, so keyboard and screen-reader users can reset a value. */
+function ResetLink({ isDirty, onClick }: ResetLinkProps) {
+  return (
+    <Anchor
+      component="button"
+      type="button"
+      size="xs"
+      fw={600}
+      c={isDirty ? "orange" : "dimmed"}
+      disabled={!isDirty}
+      onClick={onClick}
+      style={{ alignSelf: "flex-start", cursor: isDirty ? "pointer" : "default" }}
+    >
+      Reset to current
+    </Anchor>
+  );
+}
+
 interface UnitInputWithRebuyProps {
   label: string;
   value: number;
   max: number;
   dailyRebuy: number;
   onChange: (value: number) => void;
-  onReset?: () => void;
-  isDirty?: boolean;
-}
-
-interface ResetLinkProps {
+  onReset: () => void;
   isDirty: boolean;
-  onClick?: () => void;
 }
 
-const ResetLink = memo(function ResetLink({
-  isDirty,
-  onClick,
-}: ResetLinkProps) {
-  return (
-    <Text
-      size="xs"
-      c={isDirty ? "orange" : "dimmed"}
-      fw={600}
-      style={{ cursor: isDirty ? "pointer" : "default" }}
-      onClick={isDirty ? onClick : undefined}
-    >
-      Reset to current
-    </Text>
-  );
-});
-
-const UnitInputWithRebuy = memo(function UnitInputWithRebuy({
+function UnitInputWithRebuy({
   label,
   value,
   max,
@@ -311,150 +325,62 @@ const UnitInputWithRebuy = memo(function UnitInputWithRebuy({
         Daily buy: {dailyRebuy.toLocaleString()} · Double buy:{" "}
         {(dailyRebuy * 2).toLocaleString()} · Max: {max.toLocaleString()}
       </Text>
-      {onReset && <ResetLink isDirty={Boolean(isDirty)} onClick={onReset} />}
+      <ResetLink isDirty={isDirty} onClick={onReset} />
     </Stack>
   );
-});
+}
 
 interface NationUnitPlannerProps {
   form: DamageForm;
   basePath: "nation1" | "nation2";
-  initialCityCount?: number;
-  baselineUnits?: {
-    soldiers: number;
-    tanks: number;
-    aircraft: number;
-    ships: number;
-  };
+  /** The nation's real city count, where the planner starts. */
+  initialCityCount: number;
+  /** The nation's current units: "Reset to current" restores them, and no cap goes below them. */
+  baselineUnits: Record<UnitKey, number>;
 }
 
+/**
+ * Plans unit counts from improvements and daily buys. The page remounts it for each nation
+ * pair, so its own state starts from the loaded nation. It only changes the form's units when
+ * the user edits them: the caps are estimates and never overwrite the real counts.
+ */
 // Per PWPedia: "Propaganda-Bureau" and "Beige-Buff" articles.
-const NationUnitPlanner = memo(function NationUnitPlanner({
+function NationUnitPlanner({
   form,
   basePath,
   initialCityCount,
   baselineUnits,
 }: NationUnitPlannerProps) {
-  const [cityCount, setCityCount] = useState(0);
-  const [mmrCounts, setMmrCounts] = useState<MmrCounts>({
-    barracks: 5,
-    factories: 5,
-    hangars: 5,
-    drydocks: 3,
-  });
+  const [cityCount, setCityCount] = useState(initialCityCount);
+  const [mmrCounts, setMmrCounts] = useState<MmrCounts>(MAX_MMR_COUNTS);
   const [propagandaBureau, setPropagandaBureau] = useState(false);
-  const baselineRef = useRef({
-    units: {
-      soldiers: form.values[basePath].soldiers,
-      tanks: form.values[basePath].tanks,
-      aircraft: form.values[basePath].aircraft,
-      ships: form.values[basePath].ships,
-    },
-    cityCount: initialCityCount ?? 0,
-    mmrCounts: {
-      barracks: 5,
-      factories: 5,
-      hangars: 5,
-      drydocks: 3,
-    },
-  });
-  const lastNationIdRef = useRef<number | null>(null);
+  const units = form.values[basePath];
+  const dailyMultiplier = propagandaBureau ? 1.1 : 1;
 
-  useEffect(() => {
-    const nationId = form.values[basePath].id;
-    if (!nationId || nationId === lastNationIdRef.current) return;
-    lastNationIdRef.current = nationId;
-    const initialCities = initialCityCount ?? 0;
-    const defaultMmr = {
-      barracks: 5,
-      factories: 5,
-      hangars: 5,
-      drydocks: 3,
-    };
-    setCityCount(initialCities);
-    setMmrCounts(defaultMmr);
-    baselineRef.current = {
-      units: {
-        soldiers: form.values[basePath].soldiers,
-        tanks: form.values[basePath].tanks,
-        aircraft: form.values[basePath].aircraft,
-        ships: form.values[basePath].ships,
-      },
-      cityCount: initialCities,
-      mmrCounts: defaultMmr,
-    };
-  }, [basePath, form.values, form.values[basePath].id, initialCityCount]);
-
-  useEffect(() => {
-    if (!baselineUnits) return;
-    baselineRef.current.units = {
-      soldiers: baselineUnits.soldiers,
-      tanks: baselineUnits.tanks,
-      aircraft: baselineUnits.aircraft,
-      ships: baselineUnits.ships,
-    };
-    if (typeof initialCityCount === "number") {
-      baselineRef.current.cityCount = initialCityCount;
+  // Improvements × cities, but never below what the nation already has: capacity research
+  // raises the real cap beyond the improvements.
+  const maxUnits = useMemo(() => {
+    const out = {} as Record<UnitKey, number>;
+    for (const unit of UNIT_KEYS) {
+      const config = UNIT_CONFIG[unit];
+      out[unit] = Math.max(
+        mmrCounts[config.improvementKey] * cityCount * config.capacity,
+        baselineUnits[unit],
+      );
     }
-  }, [baselineUnits, initialCityCount]);
+    return out;
+  }, [mmrCounts, cityCount, baselineUnits]);
 
-  const totalImprovements = useMemo(
-    () => ({
-      barracks: mmrCounts.barracks * cityCount,
-      factories: mmrCounts.factories * cityCount,
-      hangars: mmrCounts.hangars * cityCount,
-      drydocks: mmrCounts.drydocks * cityCount,
-    }),
-    [mmrCounts, cityCount],
-  );
-
-  const dailyMultiplier = 1 + (propagandaBureau ? 0.1 : 0);
-
-  const maxUnits = useMemo(
-    () => ({
-      soldiers: totalImprovements.barracks * UNIT_CONFIG.soldiers.capacity,
-      tanks: totalImprovements.factories * UNIT_CONFIG.tanks.capacity,
-      aircraft: totalImprovements.hangars * UNIT_CONFIG.aircraft.capacity,
-      ships: totalImprovements.drydocks * UNIT_CONFIG.ships.capacity,
-    }),
-    [totalImprovements],
-  );
-
-  const dailyRebuy = useMemo(
-    () => ({
-      soldiers: Math.floor(
-        totalImprovements.barracks *
-          UNIT_CONFIG.soldiers.perDay *
-          dailyMultiplier,
-      ),
-      tanks: Math.floor(
-        totalImprovements.factories *
-          UNIT_CONFIG.tanks.perDay *
-          dailyMultiplier,
-      ),
-      aircraft: Math.floor(
-        totalImprovements.hangars *
-          UNIT_CONFIG.aircraft.perDay *
-          dailyMultiplier,
-      ),
-      ships: Math.floor(
-        totalImprovements.drydocks * UNIT_CONFIG.ships.perDay * dailyMultiplier,
-      ),
-    }),
-    [totalImprovements, dailyMultiplier],
-  );
-
-  useEffect(() => {
-    (["soldiers", "tanks", "aircraft", "ships"] as UnitKey[]).forEach(
-      (unit) => {
-        const current = form.values[basePath][unit];
-        const max = maxUnits[unit];
-        if (current > max) {
-          form.setFieldValue(`${basePath}.${unit}`, max);
-        }
-      },
-    );
-  }, [basePath, form, maxUnits]);
+  const dailyRebuy = useMemo(() => {
+    const out = {} as Record<UnitKey, number>;
+    for (const unit of UNIT_KEYS) {
+      const config = UNIT_CONFIG[unit];
+      out[unit] = Math.floor(
+        mmrCounts[config.improvementKey] * cityCount * config.perDay * dailyMultiplier,
+      );
+    }
+    return out;
+  }, [mmrCounts, cityCount, dailyMultiplier]);
 
   const updateMmrCount = (key: keyof MmrCounts, value: number) => {
     setMmrCounts((prev) => ({
@@ -464,10 +390,7 @@ const NationUnitPlanner = memo(function NationUnitPlanner({
   };
 
   const setUnitValue = (unit: UnitKey, value: number) => {
-    form.setFieldValue(
-      `${basePath}.${unit}`,
-      clampNumber(value, 0, maxUnits[unit]),
-    );
+    form.setFieldValue(`${basePath}.${unit}`, clampNumber(value, 0, maxUnits[unit]));
   };
 
   return (
@@ -487,8 +410,8 @@ const NationUnitPlanner = memo(function NationUnitPlanner({
             allowDecimal={false}
           />
           <ResetLink
-            isDirty={cityCount !== baselineRef.current.cityCount}
-            onClick={() => setCityCount(baselineRef.current.cityCount)}
+            isDirty={cityCount !== initialCityCount}
+            onClick={() => setCityCount(initialCityCount)}
           />
         </Stack>
         <Switch
@@ -499,150 +422,49 @@ const NationUnitPlanner = memo(function NationUnitPlanner({
         />
       </Group>
       <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
-        <Stack gap={4}>
-          <NumberInput
-            label="Barracks per City"
-            value={mmrCounts.barracks}
-            onChange={(value) =>
-              updateMmrCount("barracks", normalizeNumberInput(value))
-            }
-            min={0}
-            max={MAX_MMR_COUNTS.barracks}
-            allowDecimal={false}
-          />
-          <ResetLink
-            isDirty={
-              mmrCounts.barracks !== baselineRef.current.mmrCounts.barracks
-            }
-            onClick={() =>
-              updateMmrCount("barracks", baselineRef.current.mmrCounts.barracks)
-            }
-          />
-        </Stack>
-        <Stack gap={4}>
-          <NumberInput
-            label="Factories per City"
-            value={mmrCounts.factories}
-            onChange={(value) =>
-              updateMmrCount("factories", normalizeNumberInput(value))
-            }
-            min={0}
-            max={MAX_MMR_COUNTS.factories}
-            allowDecimal={false}
-          />
-          <ResetLink
-            isDirty={
-              mmrCounts.factories !== baselineRef.current.mmrCounts.factories
-            }
-            onClick={() =>
-              updateMmrCount(
-                "factories",
-                baselineRef.current.mmrCounts.factories,
-              )
-            }
-          />
-        </Stack>
-        <Stack gap={4}>
-          <NumberInput
-            label="Hangars per City"
-            value={mmrCounts.hangars}
-            onChange={(value) =>
-              updateMmrCount("hangars", normalizeNumberInput(value))
-            }
-            min={0}
-            max={MAX_MMR_COUNTS.hangars}
-            allowDecimal={false}
-          />
-          <ResetLink
-            isDirty={
-              mmrCounts.hangars !== baselineRef.current.mmrCounts.hangars
-            }
-            onClick={() =>
-              updateMmrCount("hangars", baselineRef.current.mmrCounts.hangars)
-            }
-          />
-        </Stack>
-        <Stack gap={4}>
-          <NumberInput
-            label="Drydocks per City"
-            value={mmrCounts.drydocks}
-            onChange={(value) =>
-              updateMmrCount("drydocks", normalizeNumberInput(value))
-            }
-            min={0}
-            max={MAX_MMR_COUNTS.drydocks}
-            allowDecimal={false}
-          />
-          <ResetLink
-            isDirty={
-              mmrCounts.drydocks !== baselineRef.current.mmrCounts.drydocks
-            }
-            onClick={() =>
-              updateMmrCount("drydocks", baselineRef.current.mmrCounts.drydocks)
-            }
-          />
-        </Stack>
+        {UNIT_KEYS.map((unit) => {
+          const key = UNIT_CONFIG[unit].improvementKey;
+          return (
+            <Stack gap={4} key={key}>
+              <NumberInput
+                label={`${UNIT_CONFIG[unit].improvementLabel} per City`}
+                value={mmrCounts[key]}
+                onChange={(value) => updateMmrCount(key, normalizeNumberInput(value))}
+                min={0}
+                max={MAX_MMR_COUNTS[key]}
+                allowDecimal={false}
+              />
+              <ResetLink
+                isDirty={mmrCounts[key] !== MAX_MMR_COUNTS[key]}
+                onClick={() => updateMmrCount(key, MAX_MMR_COUNTS[key])}
+              />
+            </Stack>
+          );
+        })}
       </SimpleGrid>
       <Divider my="xs" />
       <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-        <UnitInputWithRebuy
-          label={UNIT_CONFIG.soldiers.label}
-          value={form.values[basePath].soldiers}
-          max={maxUnits.soldiers}
-          dailyRebuy={dailyRebuy.soldiers}
-          onChange={(value) => setUnitValue("soldiers", value)}
-          onReset={() =>
-            setUnitValue("soldiers", baselineRef.current.units.soldiers)
-          }
-          isDirty={
-            form.values[basePath].soldiers !==
-            baselineRef.current.units.soldiers
-          }
-        />
-        <UnitInputWithRebuy
-          label={UNIT_CONFIG.tanks.label}
-          value={form.values[basePath].tanks}
-          max={maxUnits.tanks}
-          dailyRebuy={dailyRebuy.tanks}
-          onChange={(value) => setUnitValue("tanks", value)}
-          onReset={() => setUnitValue("tanks", baselineRef.current.units.tanks)}
-          isDirty={
-            form.values[basePath].tanks !== baselineRef.current.units.tanks
-          }
-        />
-        <UnitInputWithRebuy
-          label={UNIT_CONFIG.aircraft.label}
-          value={form.values[basePath].aircraft}
-          max={maxUnits.aircraft}
-          dailyRebuy={dailyRebuy.aircraft}
-          onChange={(value) => setUnitValue("aircraft", value)}
-          onReset={() =>
-            setUnitValue("aircraft", baselineRef.current.units.aircraft)
-          }
-          isDirty={
-            form.values[basePath].aircraft !==
-            baselineRef.current.units.aircraft
-          }
-        />
-        <UnitInputWithRebuy
-          label={UNIT_CONFIG.ships.label}
-          value={form.values[basePath].ships}
-          max={maxUnits.ships}
-          dailyRebuy={dailyRebuy.ships}
-          onChange={(value) => setUnitValue("ships", value)}
-          onReset={() => setUnitValue("ships", baselineRef.current.units.ships)}
-          isDirty={
-            form.values[basePath].ships !== baselineRef.current.units.ships
-          }
-        />
+        {UNIT_KEYS.map((unit) => (
+          <UnitInputWithRebuy
+            key={unit}
+            label={UNIT_CONFIG[unit].label}
+            value={units[unit]}
+            max={maxUnits[unit]}
+            dailyRebuy={dailyRebuy[unit]}
+            onChange={(value) => setUnitValue(unit, value)}
+            onReset={() => setUnitValue(unit, baselineUnits[unit])}
+            isDirty={units[unit] !== baselineUnits[unit]}
+          />
+        ))}
       </SimpleGrid>
       <Text size="xs" c="dimmed">
-        Max units = MMR improvements per city × cities. Limits here do not
-        account for population caps or military research.
+        Max units = improvements per city × cities, and never less than the nation has now
+        (capacity research raises the real cap). Daily buys and caps don&apos;t include
+        military research or population limits.
       </Text>
     </Stack>
   );
-});
+}
 
 const buildNationOptions = (
   nation1Id: number,
@@ -735,134 +557,145 @@ const buildDefaultInputs = (
   },
 });
 
-const parseNationIdInput = (value: string): number => {
-  if (!value) return 0;
-  const match = value.trim().match(/\d{1,10}/);
-  return match ? Number(match[0]) : 0;
-};
-
+/** A nation id from an id, link or search label; a name is searched for (first match). */
 const resolveNationId = async (value: string): Promise<number> => {
-  const parsed = parseNationIdInput(value);
-  if (parsed) return parsed;
   const query = value.trim();
   if (!query) return 0;
+  const parsed = parseNationId(query);
+  if (parsed) return Number(normalizeNationId(parsed) ?? 0);
   const results = await searchNations(query, 5);
   return results[0] ? Number(results[0].id) : 0;
 };
 
-interface NationAutocompleteFieldProps {
-  label: string;
-  value: string;
-  onCommit: (value: string) => void;
+/** Both nations' ids, or a message naming what matched nothing. Throws if the search fails. */
+async function resolveNationPair(query1: string, query2: string): Promise<[number, number] | string> {
+  if (!query1.trim() || !query2.trim()) return "Enter both nations.";
+  const [id1, id2] = await Promise.all([resolveNationId(query1), resolveNationId(query2)]);
+  const unmatched = [id1 ? null : query1.trim(), id2 ? null : query2.trim()].filter(Boolean);
+  if (unmatched.length) {
+    return `No nation matches ${unmatched.map((q) => `"${q}"`).join(" or ")}. Pick one from the list or enter its ID or link.`;
+  }
+  return [id1, id2];
 }
 
-const NationAutocompleteField = memo(function NationAutocompleteField({
-  label,
-  value,
-  onCommit,
-}: NationAutocompleteFieldProps) {
-  const [inputValue, setInputValue] = useState(value);
-  const [debouncedInput] = useDebouncedValue(inputValue, 300);
+interface NationAutocompleteFieldProps {
+  label?: string;
+  placeholder?: string;
+  leftSection?: ReactNode;
+  value: string;
+  onChange: (value: string) => void;
+}
 
-  useEffect(() => {
-    setInputValue(value);
-  }, [value]);
+function NationAutocompleteField({
+  label,
+  placeholder,
+  leftSection,
+  value,
+  onChange,
+}: NationAutocompleteFieldProps) {
+  // Search only what the user types, not an id or label the page filled in or they picked.
+  const [hasTyped, setHasTyped] = useState(false);
+  const [debouncedValue] = useDebouncedValue(value, 300);
+  const query = debouncedValue.trim();
+  const isPickedOrLink = Boolean(parseNationId(query)) && !/^\d+$/.test(query);
+  const shouldSearch = hasTyped && query.length >= 2 && !isPickedOrLink;
 
   const { data: options = [] } = useQuery({
-    queryKey: ["nation-search", debouncedInput],
-    queryFn: () =>
-      debouncedInput.length >= 2
-        ? searchNations(debouncedInput, 10)
-        : Promise.resolve([]),
-    enabled: debouncedInput.length >= 2,
+    queryKey: ["nation-search", query],
+    queryFn: ({ signal }) => searchNations(query, 10, signal),
+    enabled: shouldSearch,
+    staleTime: 60_000,
   });
 
   const optionData = useMemo(
     () =>
-      options.slice(0, 6).map((option) => ({
+      (shouldSearch ? options : []).slice(0, 6).map((option) => ({
         value: option.label,
         label: option.label,
       })),
-    [options],
+    [options, shouldSearch],
   );
 
   return (
     <Autocomplete
       label={label}
-      value={inputValue}
-      onChange={setInputValue}
+      placeholder={placeholder}
+      leftSection={leftSection}
+      value={value}
+      onChange={(next) => {
+        setHasTyped(true);
+        onChange(next);
+      }}
       data={optionData}
       limit={6}
-      onBlur={() => onCommit(inputValue)}
-      onOptionSubmit={(selected) => {
-        setInputValue(selected);
-        onCommit(selected);
-      }}
     />
   );
-});
+}
 
 type DamageForm = ReturnType<typeof useForm<DamageCalculationInput>>;
 
 interface DamageNationSearchRowProps {
-  form: DamageForm;
-  nation1Query: string;
-  nation2Query: string;
-  onCommitNation1: (value: string) => void;
-  onCommitNation2: (value: string) => void;
+  initialNation1: string;
+  initialNation2: string;
+  onLoad: (nation1Query: string, nation2Query: string) => void;
+  loading: boolean;
+  error: string | null;
 }
 
+/**
+ * The nation pickers above the inputs. The page keys it by the loaded pair, so it starts from
+ * that pair and keeps what the user types until they load. Enter or the button loads.
+ */
 function DamageNationSearchRow({
-  form,
-  nation1Query,
-  nation2Query,
-  onCommitNation1,
-  onCommitNation2,
+  initialNation1,
+  initialNation2,
+  onLoad,
+  loading,
+  error,
 }: DamageNationSearchRowProps) {
-  const navigate = useNavigate();
+  const [nation1Query, setNation1Query] = useState(initialNation1);
+  const [nation2Query, setNation2Query] = useState(initialNation2);
 
   return (
     <Paper p="md" withBorder radius="md">
-      <Stack gap="sm">
-        <Flex
-          direction={{ base: "column", sm: "row" }}
-          gap="sm"
-          align={{ base: "stretch", sm: "flex-end" }}
-          wrap="nowrap"
-        >
-          <Box flex={{ sm: 1 }} miw={{ sm: 0 }}>
-            <NationAutocompleteField
-              label="Nation 1 ID, name, or leader"
-              value={nation1Query}
-              onCommit={onCommitNation1}
-            />
-          </Box>
-          <Box flex={{ sm: 1 }} miw={{ sm: 0 }}>
-            <NationAutocompleteField
-              label="Nation 2 ID, name, or leader"
-              value={nation2Query}
-              onCommit={onCommitNation2}
-            />
-          </Box>
-          <Button
-            variant="light"
-            type="button"
-            onClick={async () => {
-              const nation1Id =
-                form.values.nation1Id ||
-                (await resolveNationId(nation1Query));
-              const nation2Id =
-                form.values.nation2Id ||
-                (await resolveNationId(nation2Query));
-              if (nation1Id && nation2Id) {
-                navigate(`/damage?nation1=${nation1Id}&nation2=${nation2Id}`);
-              }
-            }}
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          onLoad(nation1Query, nation2Query);
+        }}
+      >
+        <Stack gap="xs">
+          <Flex
+            direction={{ base: "column", sm: "row" }}
+            gap="sm"
+            align={{ base: "stretch", sm: "flex-end" }}
+            wrap="nowrap"
           >
-            Reload Nations
-          </Button>
-        </Flex>
-      </Stack>
+            <Box flex={{ sm: 1 }} miw={{ sm: 0 }}>
+              <NationAutocompleteField
+                label="Nation 1 ID, name, or leader"
+                value={nation1Query}
+                onChange={setNation1Query}
+              />
+            </Box>
+            <Box flex={{ sm: 1 }} miw={{ sm: 0 }}>
+              <NationAutocompleteField
+                label="Nation 2 ID, name, or leader"
+                value={nation2Query}
+                onChange={setNation2Query}
+              />
+            </Box>
+            <Button variant="light" type="submit" loading={loading}>
+              Load Nations
+            </Button>
+          </Flex>
+          {error ? (
+            <Text c="red" size="sm">
+              {error}
+            </Text>
+          ) : null}
+        </Stack>
+      </form>
     </Paper>
   );
 }
@@ -889,10 +722,7 @@ interface NationDamageModifiersProps {
 // Per PWPedia: "Soldiers", "Vital-Defense-System", "Iron-Dome",
 // "Fallout-Shelter", "Guiding-Satellite", "Military-Salvage", and
 // "Advanced-Pirate-Economy" articles.
-const NationDamageModifiers = memo(function NationDamageModifiers({
-  form,
-  basePath,
-}: NationDamageModifiersProps) {
+function NationDamageModifiers({ form, basePath }: NationDamageModifiersProps) {
   const isChecked = (
     field:
       | "soldiersUseMunitions"
@@ -974,13 +804,14 @@ const NationDamageModifiers = memo(function NationDamageModifiers({
       />
       <Divider my="sm" />
       <NumberInput
-        label="Target City Infrastructure"
+        label="City Infrastructure When Attacked"
+        description="Infrastructure of this nation's city that the other side's attacks hit (by default its highest-infrastructure city)."
         {...form.getInputProps(`${basePath}.cityInfrastructure`)}
         min={0}
       />
     </>
   );
-});
+}
 
 function PresetFlagImage({
   src,
@@ -993,8 +824,9 @@ function PresetFlagImage({
   w: number;
   h: number;
 }) {
-  const [visible, setVisible] = useState(!!src);
-  if (!src || !visible) return null;
+  // The URL that failed, so a later flag in the same place still shows.
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  if (!src || src === failedSrc) return null;
   return (
     <Image
       src={src}
@@ -1004,15 +836,15 @@ function PresetFlagImage({
       radius="sm"
       fit="contain"
       style={{ flexShrink: 0 }}
-      onError={() => setVisible(false)}
+      onError={() => setFailedSrc(src)}
     />
   );
 }
 
-function DamageDiscordPerkPromo() {
+function DamageDiscordPerkPromo({ redirectPath }: { redirectPath: string }) {
   const { colorScheme } = useMantineColorScheme();
   const isLight = colorScheme === "light";
-  const loginUrl = getDiscordLoginUrl("/damage");
+  const loginUrl = getDiscordLoginUrl(redirectPath);
 
   return (
     <Card
@@ -1109,6 +941,26 @@ function DamageDiscordPerkPromo() {
   );
 }
 
+/** Signed in with Discord but no nation linked: linking, not signing in, unlocks the presets. */
+function DamageLinkNationPrompt({ onLink }: { onLink: () => void }) {
+  return (
+    <Alert
+      color="indigo"
+      variant="light"
+      title="Link your nation for war presets"
+      icon={<IconLink size={18} />}
+    >
+      <Text size="sm">
+        You&apos;re signed in with Discord. Link your Politics &amp; War nation to open the
+        calculator on any of your active wars in one click.
+      </Text>
+      <Button size="xs" variant="light" color="indigo" mt="sm" onClick={onLink}>
+        Link Nation
+      </Button>
+    </Alert>
+  );
+}
+
 /** Same tints as DamageTable: Nation 1 blue / Nation 2 red columns. */
 const DAMAGE_PRESET_ATTACKER_BG = "rgba(34, 139, 230, 0.12)";
 const DAMAGE_PRESET_DEFENDER_BG = "rgba(250, 82, 82, 0.12)";
@@ -1126,9 +978,11 @@ function DamageNationFlagHeader({
   const theme = useMantineTheme();
   const { colorScheme } = useMantineColorScheme();
   const isDark = colorScheme === "dark";
-  const [imgFailed, setImgFailed] = useState(false);
+  // The URL that failed, so another nation shown here still gets its flag.
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const initial = name.trim().charAt(0).toUpperCase() || "?";
-  const showImg = Boolean(flagUrl?.trim()) && !imgFailed;
+  const url = flagUrl?.trim() || null;
+  const showImg = Boolean(url) && url !== failedUrl;
   const border = isDark ? theme.colors.dark[4] : theme.colors.gray[4];
 
   return (
@@ -1146,12 +1000,12 @@ function DamageNationFlagHeader({
     >
       {showImg ? (
         <Image
-          src={flagUrl!.trim()}
+          src={url!}
           alt=""
           w={120}
           h={80}
           fit="contain"
-          onError={() => setImgFailed(true)}
+          onError={() => setFailedUrl(url)}
         />
       ) : (
         <Center h="100%">
@@ -1222,18 +1076,14 @@ function DamageNationColumnHeader({
 
 /**
  * Metrics from GET /api/damage/linked-active-wars.
- * Supports renamed JSON keys; returns NaN when missing or non-numeric (never pretend 0 is real).
+ * Returns NaN when missing or non-numeric (never pretend 0 is real).
  */
 function linkedWarPresetProgress(w: DamageLinkedWarPreset): {
   enemyRes: number;
   yourMaps: number;
 } {
-  const legacy = w as DamageLinkedWarPreset & {
-    linked_resistance?: number;
-    linked_maps?: number;
-  };
-  const rawRes = w.enemy_resistance ?? legacy.linked_resistance;
-  const rawMaps = w.your_maps ?? legacy.linked_maps;
+  const rawRes = w.enemy_resistance;
+  const rawMaps = w.your_maps;
   const toClampedOrNaN = (raw: unknown, cap: number): number => {
     if (raw === undefined || raw === null || raw === "") return Number.NaN;
     const n = Number(raw);
@@ -1247,7 +1097,7 @@ function linkedWarPresetProgress(w: DamageLinkedWarPreset): {
 }
 
 function formatPresetMetric(value: number, denominator: number): string {
-  if (!Number.isFinite(value)) return "NaN";
+  if (!Number.isFinite(value)) return "—";
   return `${value}/${denominator}`;
 }
 
@@ -1489,244 +1339,250 @@ function DamageWarPresetsSection({
   );
 }
 
+const retryTransientOnce = (failureCount: number, error: unknown) =>
+  failureCount < 1 && isTransientApiError(error);
+
 export function DamagePage() {
   const location = useLocation();
   const navigate = useNavigate();
   const params = new URLSearchParams(location.search);
-  const nation1 = params.get("nation1");
-  const nation2 = params.get("nation2");
-  const [inputNation1, setInputNation1] = useState("");
-  const [inputNation2, setInputNation2] = useState("");
-  const [nation1Query, setNation1Query] = useState("");
-  const [nation2Query, setNation2Query] = useState("");
+  const rawNation1 = params.get("nation1") ?? "";
+  const rawNation2 = params.get("nation2") ?? "";
+  const urlNation1 = normalizeNationId(rawNation1);
+  const urlNation2 = normalizeNationId(rawNation2);
+  /** The loaded pair ("123-456"), or null on the start page. */
+  const pairKey = urlNation1 && urlNation2 ? `${urlNation1}-${urlNation2}` : null;
+  const parsedNation1 = Number(urlNation1 ?? 0);
+  const parsedNation2 = Number(urlNation2 ?? 0);
+  const isNarrowWarForm = useIsMobile();
+
+  // Start page. The inputs start from the link, which may carry only one nation
+  // (Raid Targets sends just nation2 when no nation of yours is loaded).
+  const [inputNation1, setInputNation1] = useState(rawNation1);
+  const [inputNation2, setInputNation2] = useState(rawNation2);
   const [hasTouchedNation1Input, setHasTouchedNation1Input] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+  const [isResolvingStart, setIsResolvingStart] = useState(false);
+  const startRequestRef = useRef(0);
+  const [verifyModalOpen, setVerifyModalOpen] = useState(false);
+
+  // Loaded pair.
+  const [seededPairKey, setSeededPairKey] = useState<string | null>(null);
+  const [calculated, setCalculated] = useState<{
+    pairKey: string;
+    response: DamageResponse;
+  } | null>(null);
   const [isCalculating, setIsCalculating] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-  const [calculatedData, setCalculatedData] = useState<DamageResponse | null>(
-    null,
-  );
-
-  const parsedNation1 = nation1 ? Number(nation1) : 0;
-  const parsedNation2 = nation2 ? Number(nation2) : 0;
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [isLoadingNations, setIsLoadingNations] = useState(false);
+  const calculateRequestRef = useRef(0);
+  const loadRequestRef = useRef(0);
+  /** The user asked to reload the same pair: the next data replaces their inputs. */
+  const reseedRef = useRef(false);
 
   const form = useForm<DamageCalculationInput>({
     initialValues: buildDefaultInputs(parsedNation1, parsedNation2),
-  });
-
-  const [debouncedInputNation1] = useDebouncedValue(inputNation1, 300);
-  const [debouncedInputNation2] = useDebouncedValue(inputNation2, 300);
-
-  const isNarrowWarForm = useMediaQuery("(max-width: 48em)", false, {
-    getInitialValueInEffect: false,
-  });
-
-  const { data: inputNation1Options = [] } = useQuery({
-    queryKey: ["nation-search", debouncedInputNation1],
-    queryFn: () =>
-      debouncedInputNation1.length >= 1
-        ? searchNations(debouncedInputNation1, 15)
-        : Promise.resolve([]),
-    enabled: debouncedInputNation1.length >= 1,
-  });
-
-  const { data: inputNation2Options = [] } = useQuery({
-    queryKey: ["nation-search", debouncedInputNation2],
-    queryFn: () =>
-      debouncedInputNation2.length >= 1
-        ? searchNations(debouncedInputNation2, 15)
-        : Promise.resolve([]),
-    enabled: debouncedInputNation2.length >= 1,
-  });
-  const { data: linkedNationData, isFetched: linkedNationFetched } = useQuery({
-    queryKey: ["linkedNation"],
-    queryFn: async () => {
-      try {
-        return await getLinkedNation();
-      } catch {
-        return null;
-      }
+    validate: {
+      nation1: { cityInfrastructure: validateCityInfrastructure },
+      nation2: { cityInfrastructure: validateCityInfrastructure },
     },
-    retry: false,
   });
 
-  const showLinkedWarPresets = Boolean(
-    linkedNationData?.linked && linkedNationData?.nation_id,
-  );
+  const linkedNationQuery = useLinkedNation();
+  const linkedNation = linkedNationQuery.data;
+  // null means signed out (401). A failed check is neither: it shows no prompt.
+  const signedOut = linkedNationQuery.isSuccess && !linkedNation?.authenticated;
+  const signedInUnlinked =
+    linkedNationQuery.isSuccess && Boolean(linkedNation?.authenticated) && !linkedNation?.linked;
+  const linkedNationId = linkedNation?.linked
+    ? normalizeNationId(String(linkedNation.nation_id ?? ""))
+    : undefined;
+  const showLinkedWarPresets = Boolean(linkedNationId);
 
   const linkedWarsQuery = useQuery<DamageLinkedActiveWarsResponse>({
-    queryKey: ["damage-linked-wars", linkedNationData?.nation_id],
+    queryKey: ["damage-linked-wars", linkedNationId],
     queryFn: fetchLinkedActiveWars,
     enabled: showLinkedWarPresets,
     staleTime: 120_000,
-    retry: false,
+    retry: retryTransientOnce,
   });
 
   const onSelectLinkedWar = useCallback(
     (w: DamageLinkedWarPreset) => {
-      const raw = linkedNationData?.nation_id;
-      const linkedId =
-        raw != null && String(raw).trim() !== ""
-          ? Number(String(raw).trim())
-          : NaN;
-      if (!Number.isFinite(linkedId) || linkedId <= 0) return;
-      navigate(`/damage?nation1=${linkedId}&nation2=${w.opponent_id}`);
+      if (!linkedNationId) return;
+      navigate(`/damage?nation1=${linkedNationId}&nation2=${w.opponent_id}`);
     },
-    [navigate, linkedNationData?.nation_id],
+    [navigate, linkedNationId],
   );
 
-  const inputNation1OptionsData = useMemo(
-    () =>
-      inputNation1Options.slice(0, 6).map((option) => ({
-        value: option.label,
-        label: option.label,
-      })),
-    [inputNation1Options],
-  );
-
-  const inputNation2OptionsData = useMemo(
-    () =>
-      inputNation2Options.slice(0, 6).map((option) => ({
-        value: option.label,
-        label: option.label,
-      })),
-    [inputNation2Options],
-  );
-
+  // Start page: fill Nation 1 with the linked nation until the user types there.
   useEffect(() => {
-    if (nation1) return;
-    if (hasTouchedNation1Input) return;
-    const linkedNationId = linkedNationData?.linked
-      ? linkedNationData.nation_id || ""
-      : "";
-    if (!linkedNationId) return;
-    if (inputNation1.trim()) return;
-    const parsed = parseNationIdInput(linkedNationId);
-    if (!parsed) return;
-    setInputNation1(String(parsed));
-    setNation1Query(String(parsed));
-    form.setFieldValue("nation1Id", parsed);
-  }, [
-    nation1,
-    hasTouchedNation1Input,
-    linkedNationData?.linked,
-    linkedNationData?.nation_id,
-    inputNation1,
-    form,
-  ]);
+    if (rawNation1 || hasTouchedNation1Input || !linkedNationId) return;
+    setInputNation1((current) => (current.trim() ? current : linkedNationId));
+  }, [rawNation1, hasTouchedNation1Input, linkedNationId]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const nation1Id = await resolveNationId(inputNation1);
-    const nation2Id = await resolveNationId(inputNation2);
-    if (nation1Id && nation2Id) {
-      navigate(`/damage?nation1=${nation1Id}&nation2=${nation2Id}`);
+  const handleStartSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    const request = ++startRequestRef.current;
+    setStartError(null);
+    setIsResolvingStart(true);
+    try {
+      const resolved = await resolveNationPair(inputNation1, inputNation2);
+      if (request !== startRequestRef.current) return;
+      if (typeof resolved === "string") {
+        setStartError(resolved);
+        return;
+      }
+      navigate(`/damage?nation1=${resolved[0]}&nation2=${resolved[1]}`);
+    } catch (err) {
+      if (request === startRequestRef.current) {
+        setStartError(`Couldn't search for nations: ${toApiError(err).message}`);
+      }
+    } finally {
+      if (request === startRequestRef.current) setIsResolvingStart(false);
     }
   };
 
-  const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ["damage", nation1, nation2],
-    queryFn: async () => {
-      return fetchDamage(parsedNation1, parsedNation2);
-    },
-    retry: false,
-    enabled: !!nation1 && !!nation2,
+  const damageQuery = useQuery({
+    queryKey: ["damage", urlNation1, urlNation2],
+    queryFn: ({ signal }) => fetchDamage(parsedNation1, parsedNation2, signal),
+    enabled: pairKey !== null,
+    retry: retryTransientOnce,
     staleTime: 120_000,
     gcTime: 600_000,
   });
+  const { data } = damageQuery;
 
+  // A new pair: drop anything still in flight or shown for the previous one.
   useEffect(() => {
-    if (data?.inputs) {
-      form.setValues(data.inputs);
-      setCalculatedData(null);
-    }
-  }, [data]);
-
-  useEffect(() => {
-    setNation1Query(form.values.nation1Id ? String(form.values.nation1Id) : "");
-    setNation2Query(form.values.nation2Id ? String(form.values.nation2Id) : "");
-  }, [form.values.nation1Id, form.values.nation2Id]);
-
-  const commitNation1Query = useCallback(
-    (value: string) => {
-      setNation1Query(value);
-      form.setFieldValue("nation1Id", parseNationIdInput(value));
-    },
-    [form],
-  );
-
-  const commitNation2Query = useCallback(
-    (value: string) => {
-      setNation2Query(value);
-      form.setFieldValue("nation2Id", parseNationIdInput(value));
-    },
-    [form],
-  );
-
-  const activeData = calculatedData ?? data ?? null;
-
-  const handleCalculate = async () => {
+    calculateRequestRef.current += 1;
+    loadRequestRef.current += 1;
+    setIsCalculating(false);
+    setIsLoadingNations(false);
     setFormError(null);
-    setIsCalculating(true);
+    setSearchError(null);
+  }, [pairKey]);
+
+  // Seed the inputs once per pair. Background refetches (every response is a new object) keep
+  // the user's edits and custom result; they only refresh an untouched form, or when the user
+  // reloaded the same pair.
+  useEffect(() => {
+    if (!pairKey || !data?.inputs) return;
+    const keepEdits =
+      seededPairKey === pairKey &&
+      !reseedRef.current &&
+      (form.isDirty() || calculated?.pairKey === pairKey);
+    if (keepEdits) return;
+    reseedRef.current = false;
+    form.setInitialValues(data.inputs);
+    form.setValues(data.inputs);
+    setSeededPairKey(pairKey);
+    setCalculated(null);
+    setFormError(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs when new data arrives
+  }, [data, pairKey]);
+
+  const handleLoadNations = async (query1: string, query2: string) => {
+    const request = ++loadRequestRef.current;
+    setSearchError(null);
+    setIsLoadingNations(true);
     try {
-      const resolvedNation1 =
-        form.values.nation1Id || (await resolveNationId(nation1Query));
-      const resolvedNation2 =
-        form.values.nation2Id || (await resolveNationId(nation2Query));
-      if (!resolvedNation1 || !resolvedNation2) {
-        setFormError(
-          "Please provide valid nation IDs or select from the autocomplete list.",
-        );
-        setIsCalculating(false);
+      const resolved = await resolveNationPair(query1, query2);
+      if (request !== loadRequestRef.current) return;
+      if (typeof resolved === "string") {
+        setSearchError(resolved);
         return;
       }
-      form.setFieldValue("nation1Id", resolvedNation1);
-      form.setFieldValue("nation2Id", resolvedNation2);
-
-      const payload: DamageCalculationInput = {
-        ...form.values,
-        nation1Id: Number(resolvedNation1),
-        nation2Id: Number(resolvedNation2),
-        nation1: {
-          ...form.values.nation1,
-          id: Number(resolvedNation1),
-        },
-        nation2: {
-          ...form.values.nation2,
-          id: Number(resolvedNation2),
-        },
-        war: {
-          ...form.values.war,
-          attackerId: Number(form.values.war.attackerId),
-          defenderId: Number(form.values.war.defenderId),
-        },
-      };
-
-      const response = await calculateDamage(payload);
-      setCalculatedData(response);
+      const [id1, id2] = resolved;
+      if (String(id1) === urlNation1 && String(id2) === urlNation2) {
+        // The same nations: fetch fresh stats and start over from them.
+        reseedRef.current = true;
+        await damageQuery.refetch();
+        return;
+      }
+      navigate(`/damage?nation1=${id1}&nation2=${id2}`);
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : "Failed to calculate damage";
-      setFormError(message);
+      if (request === loadRequestRef.current) {
+        setSearchError(`Couldn't search for nations: ${toApiError(err).message}`);
+      }
     } finally {
-      setIsCalculating(false);
+      if (request === loadRequestRef.current) setIsLoadingNations(false);
     }
   };
 
-  if (!nation1 || !nation2) {
+  // Always the loaded pair: the inputs below belong to it. Other nations load from the search row.
+  const handleCalculate = async (values: DamageCalculationInput) => {
+    if (!pairKey) return;
+    const request = ++calculateRequestRef.current;
+    setFormError(null);
+    setIsCalculating(true);
+    const payload: DamageCalculationInput = {
+      ...values,
+      nation1Id: parsedNation1,
+      nation2Id: parsedNation2,
+      nation1: { ...values.nation1, id: parsedNation1 },
+      nation2: { ...values.nation2, id: parsedNation2 },
+      war: {
+        ...values.war,
+        attackerId: Number(values.war.attackerId) || parsedNation1,
+        defenderId: Number(values.war.defenderId) || parsedNation2,
+      },
+    };
+    try {
+      const response = await calculateDamage(payload);
+      if (request !== calculateRequestRef.current) return;
+      setCalculated({ pairKey, response });
+    } catch (err) {
+      if (request === calculateRequestRef.current) setFormError(toApiError(err).message);
+    } finally {
+      if (request === calculateRequestRef.current) setIsCalculating(false);
+    }
+  };
+
+  const verifyModal = (
+    <VerifyNationModal
+      opened={verifyModalOpen}
+      onClose={() => setVerifyModalOpen(false)}
+      onVerified={() => {
+        void linkedNationQuery.refetch();
+      }}
+    />
+  );
+
+  const presets = showLinkedWarPresets ? (
+    <Paper p="md" withBorder radius="md">
+      <DamageWarPresetsSection
+        wars={linkedWarsQuery.data?.wars ?? []}
+        isLoading={linkedWarsQuery.isLoading}
+        isError={linkedWarsQuery.isError}
+        error={linkedWarsQuery.error}
+        onRetry={() => void linkedWarsQuery.refetch()}
+        onSelectWar={onSelectLinkedWar}
+        selectedNation1Id={pairKey ? parsedNation1 : null}
+        selectedNation2Id={pairKey ? parsedNation2 : null}
+      />
+    </Paper>
+  ) : null;
+
+  if (!pairKey) {
     return (
       <Container size="xl" py="xl">
         <Stack gap="lg">
           <Title order={1}>Damage Calculator</Title>
 
-          {linkedNationFetched && !linkedNationData?.linked ? (
-            <DamageDiscordPerkPromo />
+          {signedOut ? (
+            <DamageDiscordPerkPromo redirectPath={`${location.pathname}${location.search}`} />
+          ) : null}
+          {signedInUnlinked ? (
+            <DamageLinkNationPrompt onLink={() => setVerifyModalOpen(true)} />
           ) : null}
 
           <Paper p="md" withBorder>
-            <form onSubmit={handleSubmit}>
+            <form onSubmit={handleStartSubmit}>
               <Stack gap="md">
                 <Text size="sm" c="dimmed">
-                  Enter two nation IDs to calculate damage potential
+                  Enter two nations to calculate damage potential
                 </Text>
                 <Flex
                   direction={{ base: "column", sm: "row" }}
@@ -1734,61 +1590,45 @@ export function DamagePage() {
                   align={{ base: "stretch", sm: "flex-end" }}
                   wrap="nowrap"
                 >
-                  <Autocomplete
-                    placeholder="Nation 1 ID, name, or leader"
-                    size="sm"
-                    flex={{ sm: 1 }}
-                    miw={{ sm: 0 }}
-                    value={inputNation1}
-                    onChange={(value) => {
-                      setHasTouchedNation1Input(true);
-                      setInputNation1(value);
-                    }}
-                    leftSection={<IconSearch size={16} />}
-                    data={inputNation1OptionsData}
-                    limit={6}
-                    onOptionSubmit={(value) => {
-                      setHasTouchedNation1Input(true);
-                      setInputNation1(value);
-                    }}
-                  />
-                  <Autocomplete
-                    placeholder="Nation 2 ID, name, or leader"
-                    size="sm"
-                    flex={{ sm: 1 }}
-                    miw={{ sm: 0 }}
-                    value={inputNation2}
-                    onChange={setInputNation2}
-                    leftSection={<IconSearch size={16} />}
-                    data={inputNation2OptionsData}
-                    limit={6}
-                    onOptionSubmit={(value) => setInputNation2(value)}
-                  />
+                  <Box flex={{ sm: 1 }} miw={{ sm: 0 }}>
+                    <NationAutocompleteField
+                      placeholder="Nation 1 ID, name, or leader"
+                      leftSection={<IconSearch size={16} />}
+                      value={inputNation1}
+                      onChange={(value) => {
+                        setHasTouchedNation1Input(true);
+                        setInputNation1(value);
+                      }}
+                    />
+                  </Box>
+                  <Box flex={{ sm: 1 }} miw={{ sm: 0 }}>
+                    <NationAutocompleteField
+                      placeholder="Nation 2 ID, name, or leader"
+                      leftSection={<IconSearch size={16} />}
+                      value={inputNation2}
+                      onChange={setInputNation2}
+                    />
+                  </Box>
                   <Button
                     type="submit"
                     size="sm"
                     leftSection={<IconCalculator size={20} />}
+                    loading={isResolvingStart}
                     disabled={!inputNation1.trim() || !inputNation2.trim()}
                   >
                     Calculate Damage
                   </Button>
                 </Flex>
+                {startError ? (
+                  <Text c="red" size="sm">
+                    {startError}
+                  </Text>
+                ) : null}
               </Stack>
             </form>
           </Paper>
 
-          {showLinkedWarPresets ? (
-            <Paper p="md" withBorder>
-              <DamageWarPresetsSection
-                wars={linkedWarsQuery.data?.wars ?? []}
-                isLoading={linkedWarsQuery.isLoading}
-                isError={linkedWarsQuery.isError}
-                error={linkedWarsQuery.error}
-                onRetry={() => void linkedWarsQuery.refetch()}
-                onSelectWar={onSelectLinkedWar}
-              />
-            </Paper>
-          ) : null}
+          {presets}
 
           <Stack gap="md">
             <Title order={2}>Damage Analysis</Title>
@@ -1799,99 +1639,292 @@ export function DamagePage() {
             <DamagePageSkeleton />
           </Stack>
         </Stack>
+        {verifyModal}
       </Container>
     );
   }
 
-  if (isLoading) {
-    return (
-      <Container size="xl" py="md">
-        <Stack gap="md">
-          <DamageCalculatorPageHeader />
+  // The custom result only counts for the pair it was calculated for.
+  const customResult = calculated?.pairKey === pairKey ? calculated.response : null;
+  const activeData = customResult ?? data ?? null;
+  const formReady = Boolean(data) && seededPairKey === pairKey;
+  const isPaused = damageQuery.fetchStatus === "paused";
+  const loadErrorMessage = damageQuery.error
+    ? toApiError(damageQuery.error).message || "An unexpected error occurred"
+    : null;
 
-          <Paper p="lg" withBorder radius="md">
-            <Stack gap="lg">
-              <div>
-                <Title order={3}>Damage Inputs</Title>
-                <Text size="sm" c="dimmed">
-                  Adjust the assumptions below and re-run the calculator with
-                  custom inputs.
-                </Text>
-              </div>
-
-              <DamageNationSearchRow
-                form={form}
-                nation1Query={nation1Query}
-                nation2Query={nation2Query}
-                onCommitNation1={(value) => {
-                  setHasTouchedNation1Input(true);
-                  commitNation1Query(value);
-                }}
-                onCommitNation2={commitNation2Query}
-              />
-
-              {showLinkedWarPresets ? (
-                <Paper p="md" withBorder radius="md">
-                  <DamageWarPresetsSection
-                    wars={linkedWarsQuery.data?.wars ?? []}
-                    isLoading={linkedWarsQuery.isLoading}
-                    isError={linkedWarsQuery.isError}
-                    error={linkedWarsQuery.error}
-                    onRetry={() => void linkedWarsQuery.refetch()}
-                    onSelectWar={onSelectLinkedWar}
-                    selectedNation1Id={parsedNation1}
-                    selectedNation2Id={parsedNation2}
-                  />
-                </Paper>
-              ) : null}
-
-              <Paper p="md" withBorder radius="md">
-                <Group gap="sm" wrap="nowrap">
-                  <Loader size="sm" />
-                  <Text size="sm" c="dimmed">
-                    Loading nation stats and form defaults…
-                  </Text>
-                </Group>
-              </Paper>
-            </Stack>
-          </Paper>
-
-          <Paper p="lg" withBorder radius="md">
-            <DamagePageSkeleton variant="results" animated />
-          </Paper>
-        </Stack>
-      </Container>
+  let results: ReactNode;
+  if (activeData) {
+    results = (
+      <Stack gap="md">
+        {loadErrorMessage && !customResult ? (
+          <Alert color="red" variant="light" title="Couldn't refresh these nations">
+            <Text size="sm">{loadErrorMessage} Showing the last loaded numbers.</Text>
+            <Button
+              variant="light"
+              color="red"
+              size="xs"
+              mt="sm"
+              onClick={() => void damageQuery.refetch()}
+            >
+              Retry
+            </Button>
+          </Alert>
+        ) : null}
+        <DamageDashboard data={activeData} />
+      </Stack>
     );
-  }
-
-  if (error && !activeData) {
-    const apiError = error as unknown as ApiError;
-
-    return (
+  } else if (damageQuery.isPending) {
+    results = (
+      <Stack gap="sm">
+        {isPaused ? (
+          <Text size="sm" c="dimmed">
+            You&apos;re offline. The calculation starts when you&apos;re back online.
+          </Text>
+        ) : null}
+        <DamagePageSkeleton variant="results" animated={!isPaused} />
+      </Stack>
+    );
+  } else {
+    results = (
       <ErrorState
         title="Failed to load damage data"
-        message={apiError.message || "An unexpected error occurred"}
-        onRetry={() => refetch()}
+        message={loadErrorMessage ?? "No damage data available."}
+        onRetry={() => void damageQuery.refetch()}
       />
     );
   }
 
-  if (!activeData) {
-    return <ErrorState title="No data" message="No damage data available" />;
-  }
+  let inputs: ReactNode = null;
+  if (formReady && data) {
+    const nation1Label = data.nations.nation1.nationName || "Nation 1";
+    const nation2Label = data.nations.nation2.nationName || "Nation 2";
+    const warTypeDescription = WAR_TYPE_OPTIONS.find(
+      (option) => option.value === form.values.war.warType,
+    )?.description;
+    const warPolicyDescriptions: Record<string, string> = Object.fromEntries(
+      WAR_POLICY_OPTIONS.map((option) => [option.value, option.description]),
+    );
+    const renderPolicyOption = ({ option }: { option: { label: string } }) => {
+      const details = option as { label: string; description?: string };
+      return (
+        <div>
+          <Text fw={600} size="sm">
+            {details.label}
+          </Text>
+          <Text
+            size="xs"
+            c="dimmed"
+            style={{
+              whiteSpace: "normal",
+              lineHeight: 1.35,
+            }}
+          >
+            {details.description}
+          </Text>
+        </div>
+      );
+    };
 
-  const nation1Label = activeData.nations.nation1.nationName || "Nation 1";
-  const nation2Label = activeData.nations.nation2.nationName || "Nation 2";
-  const nation1CityCount = activeData.nations.nation1.numCities ?? 0;
-  const nation2CityCount = activeData.nations.nation2.numCities ?? 0;
-  const baselineNation1Units = data?.inputs?.nation1;
-  const baselineNation2Units = data?.inputs?.nation2;
-  const warTypeDescription = WAR_TYPE_OPTIONS.find(
-    (option) => option.value === form.values.war.warType,
-  )?.description;
-  const warPolicyDescriptions = Object.fromEntries(
-    WAR_POLICY_OPTIONS.map((option) => [option.value, option.description]),
-  );
+    inputs = (
+      <form onSubmit={form.onSubmit(handleCalculate)}>
+        <Stack gap="lg">
+          <Grid gutter="lg">
+            {(["nation1", "nation2"] as const).map((side) => (
+              <Grid.Col key={side} span={{ base: 12, md: 6 }}>
+                <Paper p="md" withBorder radius="md">
+                  <Stack gap="sm">
+                    <DamageNationColumnHeader
+                      side={side}
+                      name={side === "nation1" ? nation1Label : nation2Label}
+                      nationId={data.nations[side].id}
+                      flagUrl={data.nations[side].flagUrl}
+                    />
+                    <NationUnitPlanner
+                      key={`${pairKey}-${side}`}
+                      form={form}
+                      basePath={side}
+                      initialCityCount={data.nations[side].numCities ?? 0}
+                      baselineUnits={data.inputs[side]}
+                    />
+                    <Select
+                      label="War Policy"
+                      data={WAR_POLICY_OPTIONS}
+                      searchable
+                      allowDeselect={false}
+                      maxDropdownHeight={320}
+                      renderOption={renderPolicyOption}
+                      {...form.getInputProps(`${side}.warpolicy`)}
+                    />
+                    {form.values[side].warpolicy && (
+                      <Text size="xs" c="dimmed">
+                        {warPolicyDescriptions[form.values[side].warpolicy]}
+                      </Text>
+                    )}
+                    <NationDamageModifiers form={form} basePath={side} />
+                  </Stack>
+                </Paper>
+              </Grid.Col>
+            ))}
+          </Grid>
+
+          <Paper p="md" withBorder radius="md">
+            <Stack gap="sm">
+              <Text size="sm" fw={600}>
+                War State
+              </Text>
+              <Select
+                label="War Type"
+                data={WAR_TYPE_OPTIONS}
+                allowDeselect={false}
+                value={form.values.war.warType}
+                onChange={(value) => {
+                  if (value) form.setFieldValue("war.warType", value as DamageWarType);
+                }}
+              />
+              {warTypeDescription && (
+                <Text size="xs" c="dimmed">
+                  {warTypeDescription}
+                </Text>
+              )}
+              <Text size="sm" fw={600}>
+                Attacker Selection
+              </Text>
+              <Text size="xs" c="dimmed">
+                Choose the war attacker (the nation that declared the war)
+                and the war defender. This affects war type and war policy
+                modifiers. It is separate from which side is making a
+                specific attack in the tables below.
+              </Text>
+              <Box w="100%" style={{ minWidth: 0 }}>
+                <SegmentedControl
+                  fullWidth
+                  orientation={
+                    isNarrowWarForm ? "vertical" : "horizontal"
+                  }
+                  value={String(
+                    form.values.war.attackerId || form.values.nation1Id,
+                  )}
+                  onChange={(value) => {
+                    const attackerId = Number(value);
+                    const defenderId =
+                      attackerId === form.values.nation1Id
+                        ? form.values.nation2Id
+                        : form.values.nation1Id;
+                    form.setFieldValue("war.attackerId", attackerId);
+                    form.setFieldValue("war.defenderId", defenderId);
+                  }}
+                  data={buildNationOptions(
+                    form.values.nation1Id,
+                    form.values.nation2Id,
+                    nation1Label,
+                    nation2Label,
+                  )}
+                  styles={{
+                    root: { minWidth: 0 },
+                    label: {
+                      whiteSpace: "normal",
+                      textAlign: "center",
+                      lineHeight: 1.35,
+                      paddingBlock: 6,
+                      paddingInline: 4,
+                    },
+                  }}
+                />
+              </Box>
+              <Divider my="sm" />
+
+              <Group grow>
+                <Select
+                  label="Air Superiority"
+                  allowDeselect={false}
+                  value={
+                    form.values.war.airSuperiorityId
+                      ? String(form.values.war.airSuperiorityId)
+                      : "none"
+                  }
+                  onChange={(value) =>
+                    form.setFieldValue(
+                      "war.airSuperiorityId",
+                      !value || value === "none" ? null : Number(value),
+                    )
+                  }
+                  data={buildNationOptions(
+                    form.values.nation1Id,
+                    form.values.nation2Id,
+                    nation1Label,
+                    nation2Label,
+                    true,
+                  )}
+                />
+              </Group>
+
+              <SimpleGrid
+                cols={{ base: 1, sm: 2 }}
+                spacing={{ base: "md", sm: "lg" }}
+              >
+                <Switch
+                  label={`Fortified (${nation1Label})`}
+                  description="Apply fortified modifier, causing 25% more casualties when defending."
+                  checked={form.values.war.nation1Fortified}
+                  onChange={(event) =>
+                    form.setFieldValue(
+                      "war.nation1Fortified",
+                      event.currentTarget.checked,
+                    )
+                  }
+                  styles={FORTIFIED_SWITCH_FIELD_STYLES}
+                />
+                <Switch
+                  label={`Fortified (${nation2Label})`}
+                  description="Apply fortified modifier, causing 25% more casualties when defending."
+                  checked={form.values.war.nation2Fortified}
+                  onChange={(event) =>
+                    form.setFieldValue(
+                      "war.nation2Fortified",
+                      event.currentTarget.checked,
+                    )
+                  }
+                  styles={FORTIFIED_SWITCH_FIELD_STYLES}
+                />
+              </SimpleGrid>
+            </Stack>
+          </Paper>
+
+          {formError && (
+            <Text c="red" size="sm">
+              {formError}
+            </Text>
+          )}
+
+          <Group justify="center">
+            <Button
+              type="submit"
+              size="sm"
+              leftSection={<IconCalculator size={20} />}
+              loading={isCalculating}
+              fullWidth
+            >
+              Recalculate Damage
+            </Button>
+          </Group>
+        </Stack>
+      </form>
+    );
+  } else if (data || damageQuery.isPending) {
+    inputs = (
+      <Paper p="md" withBorder radius="md">
+        <Group gap="sm" wrap="nowrap">
+          {isPaused ? null : <Loader size="sm" />}
+          <Text size="sm" c="dimmed">
+            {isPaused
+              ? "Waiting for a connection to load nation stats…"
+              : "Loading nation stats and form defaults…"}
+          </Text>
+        </Group>
+      </Paper>
+    );
+  }
 
   return (
     <Container size="xl" py="md">
@@ -1899,306 +1932,31 @@ export function DamagePage() {
         <DamageCalculatorPageHeader />
 
         <Paper p="lg" withBorder radius="md">
-          <form onSubmit={form.onSubmit(handleCalculate)}>
-            <Stack gap="lg">
-              <div>
-                <Title order={3}>Damage Inputs</Title>
-                <Text size="sm" c="dimmed">
-                  Adjust the assumptions below and re-run the calculator with
-                  custom inputs.
-                </Text>
-              </div>
+          <Stack gap="lg">
+            <div>
+              <Title order={3}>Damage Inputs</Title>
+              <Text size="sm" c="dimmed">
+                Adjust the assumptions below and re-run the calculator with
+                custom inputs.
+              </Text>
+            </div>
 
-              <DamageNationSearchRow
-                form={form}
-                nation1Query={nation1Query}
-                nation2Query={nation2Query}
-                onCommitNation1={(value) => {
-                  setHasTouchedNation1Input(true);
-                  commitNation1Query(value);
-                }}
-                onCommitNation2={commitNation2Query}
-              />
+            <DamageNationSearchRow
+              key={pairKey}
+              initialNation1={urlNation1 ?? ""}
+              initialNation2={urlNation2 ?? ""}
+              onLoad={(query1, query2) => void handleLoadNations(query1, query2)}
+              loading={isLoadingNations}
+              error={searchError}
+            />
 
-              {showLinkedWarPresets ? (
-                <Paper p="md" withBorder radius="md">
-                  <DamageWarPresetsSection
-                    wars={linkedWarsQuery.data?.wars ?? []}
-                    isLoading={linkedWarsQuery.isLoading}
-                    isError={linkedWarsQuery.isError}
-                    error={linkedWarsQuery.error}
-                    onRetry={() => void linkedWarsQuery.refetch()}
-                    onSelectWar={onSelectLinkedWar}
-                    selectedNation1Id={parsedNation1}
-                    selectedNation2Id={parsedNation2}
-                  />
-                </Paper>
-              ) : null}
+            {presets}
 
-              <Grid gutter="lg">
-                <Grid.Col span={{ base: 12, md: 6 }}>
-                  <Paper p="md" withBorder radius="md">
-                    <Stack gap="sm">
-                      <DamageNationColumnHeader
-                        side="nation1"
-                        name={nation1Label}
-                        nationId={activeData.nations.nation1.id}
-                        flagUrl={activeData.nations.nation1.flagUrl}
-                      />
-                      <NationUnitPlanner
-                        form={form}
-                        basePath="nation1"
-                        initialCityCount={nation1CityCount}
-                        baselineUnits={baselineNation1Units}
-                      />
-                      <Select
-                        label="War Policy"
-                        data={WAR_POLICY_OPTIONS}
-                        searchable
-                        maxDropdownHeight={320}
-                        renderOption={({ option }) => {
-                          const details = option as {
-                            label: string;
-                            description?: string;
-                          };
-                          return (
-                            <div>
-                              <Text fw={600} size="sm">
-                                {details.label}
-                              </Text>
-                              <Text
-                                size="xs"
-                                c="dimmed"
-                                style={{
-                                  whiteSpace: "normal",
-                                  lineHeight: 1.35,
-                                }}
-                              >
-                                {details.description}
-                              </Text>
-                            </div>
-                          );
-                        }}
-                        {...form.getInputProps("nation1.warpolicy")}
-                      />
-                      {form.values.nation1.warpolicy && (
-                        <Text size="xs" c="dimmed">
-                          {warPolicyDescriptions[form.values.nation1.warpolicy]}
-                        </Text>
-                      )}
-                      <NationDamageModifiers form={form} basePath="nation1" />
-                    </Stack>
-                  </Paper>
-                </Grid.Col>
-
-                <Grid.Col span={{ base: 12, md: 6 }}>
-                  <Paper p="md" withBorder radius="md">
-                    <Stack gap="sm">
-                      <DamageNationColumnHeader
-                        side="nation2"
-                        name={nation2Label}
-                        nationId={activeData.nations.nation2.id}
-                        flagUrl={activeData.nations.nation2.flagUrl}
-                      />
-                      <NationUnitPlanner
-                        form={form}
-                        basePath="nation2"
-                        initialCityCount={nation2CityCount}
-                        baselineUnits={baselineNation2Units}
-                      />
-                      <Select
-                        label="War Policy"
-                        data={WAR_POLICY_OPTIONS}
-                        searchable
-                        maxDropdownHeight={320}
-                        renderOption={({ option }) => {
-                          const details = option as {
-                            label: string;
-                            description?: string;
-                          };
-                          return (
-                            <div>
-                              <Text fw={600} size="sm">
-                                {details.label}
-                              </Text>
-                              <Text
-                                size="xs"
-                                c="dimmed"
-                                style={{
-                                  whiteSpace: "normal",
-                                  lineHeight: 1.35,
-                                }}
-                              >
-                                {details.description}
-                              </Text>
-                            </div>
-                          );
-                        }}
-                        {...form.getInputProps("nation2.warpolicy")}
-                      />
-                      {form.values.nation2.warpolicy && (
-                        <Text size="xs" c="dimmed">
-                          {warPolicyDescriptions[form.values.nation2.warpolicy]}
-                        </Text>
-                      )}
-                      <NationDamageModifiers form={form} basePath="nation2" />
-                    </Stack>
-                  </Paper>
-                </Grid.Col>
-              </Grid>
-
-              <Paper p="md" withBorder radius="md">
-                <Stack gap="sm">
-                  <Text size="sm" fw={600}>
-                    War State
-                  </Text>
-                  <Select
-                    label="War Type"
-                    data={WAR_TYPE_OPTIONS}
-                    value={form.values.war.warType}
-                    onChange={(value) =>
-                      form.setFieldValue(
-                        "war.warType",
-                        (value as DamageWarType) || "ORDINARY",
-                      )
-                    }
-                  />
-                  {warTypeDescription && (
-                    <Text size="xs" c="dimmed">
-                      {warTypeDescription}
-                    </Text>
-                  )}
-                  <Text size="sm" fw={600}>
-                    Attacker Selection
-                  </Text>
-                  <Text size="xs" c="dimmed">
-                    Choose the war attacker (the nation that declared the war)
-                    and the war defender. This affects war type and war policy
-                    modifiers. It is separate from which side is making a
-                    specific attack in the tables below.
-                  </Text>
-                  <Box w="100%" style={{ minWidth: 0 }}>
-                    <SegmentedControl
-                      fullWidth
-                      orientation={
-                        isNarrowWarForm ? "vertical" : "horizontal"
-                      }
-                      value={String(
-                        form.values.war.attackerId || form.values.nation1Id,
-                      )}
-                      onChange={(value) => {
-                        const attackerId = Number(value);
-                        const defenderId =
-                          attackerId === form.values.nation1Id
-                            ? form.values.nation2Id
-                            : form.values.nation1Id;
-                        form.setFieldValue("war.attackerId", attackerId);
-                        form.setFieldValue("war.defenderId", defenderId);
-                      }}
-                      data={buildNationOptions(
-                        form.values.nation1Id,
-                        form.values.nation2Id,
-                        nation1Label,
-                        nation2Label,
-                      )}
-                      styles={{
-                        root: { minWidth: 0 },
-                        label: {
-                          whiteSpace: "normal",
-                          textAlign: "center",
-                          lineHeight: 1.35,
-                          paddingBlock: 6,
-                          paddingInline: 4,
-                        },
-                      }}
-                    />
-                  </Box>
-                  <Divider my="sm" />
-
-                  <Group grow>
-                    <Select
-                      label="Air Superiority"
-                      value={
-                        form.values.war.airSuperiorityId
-                          ? String(form.values.war.airSuperiorityId)
-                          : "none"
-                      }
-                      onChange={(value) =>
-                        form.setFieldValue(
-                          "war.airSuperiorityId",
-                          value === "none" ? null : Number(value),
-                        )
-                      }
-                      data={buildNationOptions(
-                        form.values.nation1Id,
-                        form.values.nation2Id,
-                        nation1Label,
-                        nation2Label,
-                        true,
-                      )}
-                    />
-                  </Group>
-
-                  <SimpleGrid
-                    cols={{ base: 1, sm: 2 }}
-                    spacing={{ base: "md", sm: "lg" }}
-                  >
-                    <Switch
-                      label={`Fortified (${nation1Label})`}
-                      description="Apply fortified modifier, causing 25% more casualties when defending."
-                      checked={form.values.war.nation1Fortified}
-                      onChange={(event) =>
-                        form.setFieldValue(
-                          "war.nation1Fortified",
-                          event.currentTarget.checked,
-                        )
-                      }
-                      styles={FORTIFIED_SWITCH_FIELD_STYLES}
-                    />
-                    <Switch
-                      label={`Fortified (${nation2Label})`}
-                      description="Apply fortified modifier, causing 25% more casualties when defending."
-                      checked={form.values.war.nation2Fortified}
-                      onChange={(event) =>
-                        form.setFieldValue(
-                          "war.nation2Fortified",
-                          event.currentTarget.checked,
-                        )
-                      }
-                      styles={FORTIFIED_SWITCH_FIELD_STYLES}
-                    />
-                  </SimpleGrid>
-                </Stack>
-              </Paper>
-
-              {formError && (
-                <Text c="red" size="sm">
-                  {formError}
-                </Text>
-              )}
-
-              <Group justify="center">
-                <Button
-                  type="submit"
-                  size="sm"
-                  leftSection={
-                    isCalculating ? (
-                      <Loader size="xs" />
-                    ) : (
-                      <IconCalculator size={20} />
-                    )
-                  }
-                  loading={isCalculating}
-                  fullWidth
-                >
-                  Recalculate Damage
-                </Button>
-              </Group>
-            </Stack>
-          </form>
+            {inputs}
+          </Stack>
         </Paper>
         <Paper p="lg" withBorder radius="md">
-          <DamageDashboard data={activeData} />
+          {results}
         </Paper>
       </Stack>
     </Container>

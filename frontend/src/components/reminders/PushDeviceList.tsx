@@ -16,9 +16,18 @@ interface PushDeviceListProps {
   removingDeviceId: string | null;
   onRemove: (deviceId: string) => void;
   now: number;
+  /** Hold removals (while this browser's device is being refreshed). */
+  disabled?: boolean;
 }
 
-export function PushDeviceList({ devices, thisDeviceId, removingDeviceId, onRemove, now }: PushDeviceListProps) {
+export function PushDeviceList({
+  devices,
+  thisDeviceId,
+  removingDeviceId,
+  onRemove,
+  now,
+  disabled = false,
+}: PushDeviceListProps) {
   if (devices.length === 0) return null;
 
   // This device first; otherwise keep the server's order.
@@ -60,12 +69,12 @@ export function PushDeviceList({ devices, thisDeviceId, removingDeviceId, onRemo
               <Text size="xs" c="dimmed">
                 Added {formatLocalDate(device.createdAt)} ·{' '}
                 {device.lastSuccessAt
-                  ? `Last delivered ${formatRelativeTime(device.lastSuccessAt, now)}`
+                  ? `Last delivered ${formatRelativeTime(device.lastSuccessAt, now, { past: true })}`
                   : 'Nothing delivered yet'}
               </Text>
               {lastAttemptFailed ? (
                 <Text size="xs" c="red">
-                  Last notification failed {formatRelativeTime(device.lastFailureAt, now)}
+                  Last notification failed {formatRelativeTime(device.lastFailureAt, now, { past: true })}
                 </Text>
               ) : null}
             </Stack>
@@ -75,9 +84,14 @@ export function PushDeviceList({ devices, thisDeviceId, removingDeviceId, onRemo
               color="red"
               leftSection={<IconTrash size={12} />}
               loading={isRemoving}
-              disabled={removingDeviceId !== null && !isRemoving}
+              disabled={disabled || (removingDeviceId !== null && !isRemoving)}
               onClick={() => onRemove(device.id)}
-              aria-label={`Remove ${label}`}
+              // Labels repeat ("Chrome on Windows" on two PCs): say which one.
+              aria-label={
+                isThisDevice
+                  ? `Remove ${label} (this device)`
+                  : `Remove ${label}, added ${formatLocalDate(device.createdAt)}`
+              }
             >
               Remove
             </Button>

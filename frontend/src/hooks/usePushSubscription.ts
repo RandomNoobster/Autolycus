@@ -14,7 +14,7 @@ import {
   removePushDevice,
   sendTestPush,
 } from '@/api';
-import { toApiError } from '@/api/errors';
+import { isTransientApiError, toApiError } from '@/api/errors';
 import {
   endpointId,
   getExistingSubscription,
@@ -70,9 +70,14 @@ function dropDevice(queryClient: QueryClient, deviceId: string) {
 }
 
 function refreshAfterChange(queryClient: QueryClient) {
-  void queryClient.invalidateQueries({ queryKey: REMINDERS_QUERY_KEY });
+  // Exact: the delivery status was just set from the response, and the reminders refetch
+  // carries a newer one anyway.
+  void queryClient.invalidateQueries({ queryKey: REMINDERS_QUERY_KEY, exact: true });
   void queryClient.invalidateQueries({ queryKey: PUSH_DEVICES_QUERY_KEY });
 }
+
+const retryTransientOnce = (failureCount: number, error: unknown) =>
+  failureCount < 1 && isTransientApiError(error);
 
 export function usePushSubscription({ enabled = true }: UsePushSubscriptionOptions = {}) {
   const queryClient = useQueryClient();
@@ -81,13 +86,15 @@ export function usePushSubscription({ enabled = true }: UsePushSubscriptionOptio
   const [local, setLocal] = useState<LocalSubscription>({ checked: false, subscription: null, id: null });
   /** True once this visit has refreshed or dropped the existing subscription, or the user changed it. */
   const syncedRef = useRef(false);
+  /** The once-per-visit refresh is in flight: device and channel changes wait, so its answer can't undo them. */
+  const [syncing, setSyncing] = useState(false);
   const canUsePush = enabled && support === 'supported';
 
   const devicesQuery = useQuery({
     queryKey: PUSH_DEVICES_QUERY_KEY,
     queryFn: fetchPushDevices,
     enabled,
-    retry: false,
+    retry: retryTransientOnce,
     staleTime: 30_000,
   });
 
@@ -96,7 +103,7 @@ export function usePushSubscription({ enabled = true }: UsePushSubscriptionOptio
     queryKey: PUSH_VAPID_KEY_QUERY_KEY,
     queryFn: fetchPushVapidPublicKey,
     enabled: canUsePush,
-    retry: false,
+    retry: retryTransientOnce,
     staleTime: Infinity,
   });
 
@@ -126,20 +133,28 @@ export function usePushSubscription({ enabled = true }: UsePushSubscriptionOptio
     };
   }, [support]);
 
-  // Look for a subscription this browser already has. Never registers the service worker.
+  // Look for this browser's subscription, and look again whenever the device list or the
+  // permission changes: logging out from the sidebar or revoking the permission also drops it.
+  // Never registers the service worker.
+  const devicesUpdatedAt = devicesQuery.dataUpdatedAt;
   useEffect(() => {
     if (!canUsePush) return;
     let active = true;
     void (async () => {
       const subscription = await getExistingSubscription();
       const id = subscription ? await endpointId(subscription.endpoint).catch(() => null) : null;
-      if (!active || syncedRef.current) return;
-      setLocal({ checked: true, subscription: id ? subscription : null, id });
+      if (!active) return;
+      // The same endpoint keeps the current object, so nothing downstream re-runs.
+      setLocal((current) =>
+        current.checked && current.id === id
+          ? current
+          : { checked: true, subscription: id ? subscription : null, id }
+      );
     })();
     return () => {
       active = false;
     };
-  }, [canUsePush]);
+  }, [canUsePush, devicesUpdatedAt, permission]);
 
   const serverKey = vapidKeyQuery.data;
   const devices = devicesQuery.data?.devices;
@@ -152,14 +167,27 @@ export function usePushSubscription({ enabled = true }: UsePushSubscriptionOptio
     syncedRef.current = true;
     const subscription = local.subscription;
     const id = local.id;
+    const listed = devices.some((device) => sameDeviceId(device.id, id));
     void (async () => {
       if (!subscriptionUsesKey(subscription, serverKey.publicKey)) {
+        // It can't receive reminders any more: remove the server's record too, so it stops
+        // counting as a device.
+        if (listed) {
+          try {
+            const res = await removePushDevice(id);
+            queryClient.setQueryData<ReminderDelivery>(REMINDER_DELIVERY_QUERY_KEY, res.delivery);
+            dropDevice(queryClient, id);
+          } catch {
+            // Best-effort: the server drops it once its push service reports it gone.
+          }
+        }
         await subscription.unsubscribe().catch(() => false);
         setLocal({ checked: true, subscription: null, id: null });
         return;
       }
       // A device removed from another browser stays removed: only refresh devices the server still lists.
-      if (!devices.some((device) => sameDeviceId(device.id, id))) return;
+      if (!listed) return;
+      setSyncing(true);
       try {
         const res = await registerPushDevice(
           toRegisterRequest(subscription, { keyId: serverKey.keyId, enableChannel: false })
@@ -168,6 +196,8 @@ export function usePushSubscription({ enabled = true }: UsePushSubscriptionOptio
         upsertDevice(queryClient, res.device);
       } catch {
         // Best-effort: the device just keeps an older lastSeenAt.
+      } finally {
+        setSyncing(false);
       }
     })();
   }, [local, serverKey, devices, devicesFetching, queryClient]);
@@ -185,6 +215,7 @@ export function usePushSubscription({ enabled = true }: UsePushSubscriptionOptio
         return { device: res.device, delivery: res.delivery, subscription, id };
       } catch (err) {
         // The server didn't take it, so don't leave a subscription behind that nothing sends to.
+        // subscribeThisDevice always makes a new one, so this never drops one the server uses.
         await subscription.unsubscribe().catch(() => false);
         throw err;
       }
@@ -257,7 +288,8 @@ export function usePushSubscription({ enabled = true }: UsePushSubscriptionOptio
     mutationFn: () => sendTestPush(),
     onSuccess: ({ sent, failed, removed }) => {
       void queryClient.invalidateQueries({ queryKey: PUSH_DEVICES_QUERY_KEY });
-      if (removed > 0) void queryClient.invalidateQueries({ queryKey: REMINDERS_QUERY_KEY });
+      // The reminders refetch also refreshes the delivery status (device count, channels).
+      if (removed > 0) void queryClient.invalidateQueries({ queryKey: REMINDERS_QUERY_KEY, exact: true });
       const removedNote =
         removed > 0
           ? ` ${plural(removed, 'device')} no longer accepted notifications and ${removed === 1 ? 'was' : 'were'} removed.`
@@ -322,8 +354,14 @@ export function usePushSubscription({ enabled = true }: UsePushSubscriptionOptio
     devices: deviceList,
     devicesLoading: devicesQuery.isLoading,
     devicesError: devicesQuery.error ? toApiError(devicesQuery.error) : null,
+    /** The device list never loaded, so whether this browser is registered is unknown. */
+    devicesUnknown: enabled && !devicesQuery.data,
+    retryDevices: () => void devicesQuery.refetch(),
     keyReady: Boolean(vapidKeyQuery.data?.publicKey),
     keyError: vapidKeyQuery.error ? toApiError(vapidKeyQuery.error) : null,
+    retryKey: () => void vapidKeyQuery.refetch(),
+    /** The once-per-visit device refresh is running; hold device and channel changes until it ends. */
+    syncing,
     /** True while checking whether this browser already has a subscription. */
     checkingThisDevice: canUsePush && !local.checked,
     /** Id of this browser's device when the server lists it. */

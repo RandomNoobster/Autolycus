@@ -4,10 +4,6 @@
 
 export type NationSlot = 'nation1' | 'nation2';
 
-export function nationSlotForId(nationId: number, nation1Id: number): NationSlot {
-  return nationId === nation1Id ? 'nation1' : 'nation2';
-}
-
 export const NATION1_HEAD_TINT = { backgroundColor: 'rgba(34, 139, 230, 0.12)' };
 export const NATION2_HEAD_TINT = { backgroundColor: 'rgba(250, 82, 82, 0.12)' };
 
@@ -22,9 +18,10 @@ export function accentForSlot(slot: NationSlot): string {
   return slot === 'nation1' ? NATION1_ACCENT : NATION2_ACCENT;
 }
 
-/** Mantine Anchor color for nation name links on dark background */
-export function mantineAnchorColorForSlot(slot: NationSlot): 'blue.1' | 'red.2' {
-  return slot === 'nation1' ? 'blue.1' : 'red.2';
+/** Mantine color for nation name links on the tinted panels: light tints on dark, dark on light. */
+export function mantineAnchorColorForSlot(slot: NationSlot, scheme: 'light' | 'dark'): string {
+  if (scheme === 'dark') return slot === 'nation1' ? 'blue.1' : 'red.2';
+  return slot === 'nation1' ? 'blue.8' : 'red.8';
 }
 
 export function nationPanelBackground(slot: NationSlot): string {

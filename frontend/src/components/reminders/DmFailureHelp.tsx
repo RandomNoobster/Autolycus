@@ -53,6 +53,9 @@ export function DmFailureHelp({ reason, supportInviteUrl }: DmFailureHelpProps) 
             Mobile: profile → gear → Content &amp; Social → Server Settings → choose the server → Direct messages
             on.
           </Text>
+          <Text size="xs" c="dimmed">
+            Blocked Autolycus? Discord reports that the same way: open its profile and choose Unblock.
+          </Text>
         </>
       ),
     },

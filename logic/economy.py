@@ -1,11 +1,7 @@
 from __future__ import annotations
 
-import json
-import math
-from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Optional
-
-from .common import weird_division
 
 
 def infra_rebuild_cost(
@@ -16,103 +12,67 @@ def infra_rebuild_cost(
     """Cost for a nation to buy back destroyed infrastructure (not sell proceeds)."""
     if infra_lost <= 0:
         return 0.0
-    after = max(0.0, float(current_infra) - float(infra_lost))
-    return infra_cost(int(round(after)), int(current_infra), nation)
+    current = float(current_infra)
+    # Both ends stay fractional: rounding only one of them could make a small
+    # loss look like a sale (a negative cost).
+    return infra_cost(max(0.0, current - float(infra_lost)), current, nation)
 
 
-def infra_cost(starting_infra: int, ending_infra: int, nation: Optional[dict[str, Any]] = None) -> float:
-    def unit_cost(amount: int):
-        return ((abs(amount - 10) ** 2.2) / 710) + 300
-    difference = ending_infra - starting_infra
-    cost = 0
+def _domestic_policy(nation: dict[str, Any]) -> str:
+    """Domestic policy as an enum-style name: 'Urbanization' and 'URBANIZATION' both match."""
+    raw = nation.get('domestic_policy') or nation.get('dompolicy') or ''
+    return str(raw).strip().upper().replace(' ', '_')
+
+
+_CENT = Decimal("0.01")
+
+
+def _round2(value: float) -> float:
+    """PHP's round($value, 2): halves go away from zero on the number as written,
+    so 2.675 -> 2.68 where Python's round() gives 2.67."""
+    return float(Decimal(repr(value)).quantize(_CENT, rounding=ROUND_HALF_UP))
+
+
+def _infra_unit_price(amount: float) -> float:
+    return _round2(abs(amount - 10) ** 2.2 / 710 + 300)
+
+
+def infra_cost(starting_infra: float, ending_infra: float, nation: Optional[dict[str, Any]] = None) -> float:
+    """Cost to go from ``starting_infra`` to ``ending_infra``; negative is the $150/point sale refund.
+
+    Follows the game's calcInfraValue (PHP, on the Fandom "City Formulas" page).
+    Both ends are rounded to 2 decimals. A buy is priced in chunks, each at the
+    unit price where the chunk starts. While more than 100 is left, the next
+    chunk is ``difference % 100``, or 100 when that is 0, and the rest is the
+    last chunk. PHP's ``%`` truncates to whole numbers first, so for 150.5 the
+    first chunk is 50 and the fraction ends up in the last chunk.
+    """
+    start = _round2(starting_infra)
+    end = _round2(ending_infra)
+    difference = end - start
     if difference < 0:
         return 150 * difference
-    if difference > 100 and difference % 100 != 0:
-        delta = difference % 100
-        cost += (round(unit_cost(starting_infra), 2) * delta)
-        starting_infra += delta
-        difference -= delta
-    for _ in range(math.floor(difference // 100)):
-        cost += round(unit_cost(starting_infra), 2) * 100
-        starting_infra += 100
-        difference -= 100
-    if difference:
-        cost += (round(unit_cost(starting_infra), 2) * difference)
+    cost = 0.0
+    while difference > 100:
+        chunk = int(difference) % 100 or 100
+        cost += _infra_unit_price(start) * chunk
+        start = _round2(start + chunk)
+        difference = end - start
+    if difference > 0:
+        cost += _infra_unit_price(start) * difference
     multiplier = 1
     if nation:
         if nation.get('center_for_civil_engineering'):
             multiplier -= 0.05
         if nation.get('advanced_engineering_corps'):
             multiplier -= 0.05
-        if nation.get('dompolicy') == "URBANIZATION":
+        if _domestic_policy(nation) == "URBANIZATION":
+            # 5%, raised 50% by Government Support Agency and a further 25% by
+            # Bureau of Domestic Affairs (.ctx/projects_canon.md).
+            scale = 1.0
             if nation.get('government_support_agency'):
-                multiplier -= 0.075
-            else:
-                multiplier -= 0.05
+                scale += 0.5
+            if nation.get('bureau_of_domestic_affairs'):
+                scale += 0.25
+            multiplier -= 0.05 * scale
     return cost * multiplier
-
-
-def land_cost(starting_land: int, ending_land: int, nation: Optional[dict[str, Any]] = None) -> float:
-    def unit_cost(amount: int):
-        return (.002*(amount-20)*(amount-20))+50
-    difference = ending_land - starting_land
-    cost = 0
-    if difference < 0:
-        return 50 * difference
-    if difference > 500 and difference % 500 != 0:
-        delta = difference % 500
-        cost += round(unit_cost(starting_land), 2) * delta
-        starting_land += delta
-        difference -= delta
-    for _ in range(math.floor(difference // 500)):
-        cost += round(unit_cost(starting_land), 2) * 500
-        starting_land += 500
-        difference -= 500
-    if difference:
-        cost += (round(unit_cost(starting_land), 2) * difference)
-    multiplier = 1
-    if nation:
-        if nation['arable_land_agency']:
-            multiplier -= 0.05
-        if nation['advanced_engineering_corps']:
-            multiplier -= 0.05
-        if nation['domestic_policy'] == "RAPID_EXPANSION":
-            if nation['government_support_agency']:
-                multiplier -= 0.075
-            else:
-                multiplier -= 0.05
-    return cost * multiplier
-
-
-def city_cost(city: int, nation: Optional[dict[str, Any]] = None) -> float:
-    if city <= 1:
-        raise ValueError("The provided value cannot be less than or equal to 1.")
-    city -= 1
-    modifier = 0
-    multiplier = 1
-    if nation:
-        if nation['urban_planning']:
-            modifier -= 50000000
-        if nation['advanced_urban_planning']:
-            modifier -= 100000000
-        if nation['metropolitan_planning']:
-            modifier -= 100000000
-        if nation['domestic_policy'] == "MANIFEST_DESTINY":
-            if nation['government_support_agency']:
-                multiplier -= 0.075
-            else:
-                multiplier -= 0.05        
-    return (50000 * math.pow((city - 1), 3) + 150000 * city + 75000 + modifier) * multiplier
-
-
-def expansion_cost(current: int, end: int, infra: int, land: int, nation: Optional[dict[str, Any]] = None) -> float:
-    diff = end - current
-    if diff < 1:
-        raise ValueError("Invalid start and end input.")
-    cost = 0
-    while current < end:
-        current += 1
-        cost += city_cost(current, nation)
-        cost += infra_cost(10, infra, nation)
-        cost += land_cost(250, land, nation)
-    return cost
